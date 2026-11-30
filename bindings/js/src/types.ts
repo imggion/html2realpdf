@@ -138,7 +138,7 @@ export interface Diagnostic {
   /** Stable snapshot path to the affected node, when available. */
   nodePath?: string;
   /** Pipeline phase that produced the diagnostic. */
-  phase?: "snapshot" | "parse" | "cascade" | "computed" | "layout" | "fragmentation" | "paint" | "pdf";
+  phase?: "snapshot" | "parse" | "cascade" | "computed" | "layout" | "fragmentation" | "paint" | "pdf" | "raster";
   /** Fallback that preserved output despite the unsupported input. */
   fallback?: string;
 }
@@ -245,6 +245,50 @@ export interface RenderOptions {
   signal?: AbortSignal;
   /** Receives coarse phase-boundary progress, not per-page render progress. */
   onProgress?: (progress: RenderProgress) => void;
+}
+
+/** Encoded raster formats. Only JPEG is available; the union reserves room for more. */
+export type ImageFormat = "jpeg";
+
+/** JPEG chroma sampling: `4:2:0` is smaller, `4:4:4` keeps colored text and edges sharp. */
+export type ChromaSubsampling = "4:2:0" | "4:4:4";
+
+/**
+ * Options applied to one HTML snapshot and image render.
+ *
+ * @remarks
+ * Snapshot and resource options behave exactly as for PDF rendering. The
+ * image has the requested CSS `width` and an automatic height equal to the
+ * laid-out content; page geometry, page breaks, and PDF-only options do not
+ * apply.
+ */
+export interface ImageRenderOptions extends Omit<RenderOptions, "page" | "pageBreak" | "metadata" | "conformance" | "attachments" | "enableLinks" | "cssProfile"> {
+  /** Encoded format. Defaults to `jpeg`, the only supported value. */
+  format?: ImageFormat;
+  /**
+   * Canvas width in CSS pixels, from 1 to 4096. Defaults to the element's
+   * rendered width for Element/ref sources, and to `viewport.width` or 800
+   * for HTML strings.
+   */
+  width?: number;
+  /** Device pixels per CSS pixel, from 0.5 to 4. Defaults to `1`. */
+  scale?: number;
+  /**
+   * JPEG quality from `0` to `1`, where `0.8` means 80% (the
+   * `canvas.toBlob` and Photoshop/Lightroom scale). Defaults to `0.8`.
+   * Values outside 0...1 throw a `RangeError`; `0` encodes at the minimum
+   * valid quality (1%) and reports a diagnostic.
+   */
+  quality?: number;
+  /**
+   * Chroma sampling. Defaults to `4:2:0`, or `4:4:4` when `quality >= 0.9`.
+   * An explicit value always wins.
+   */
+  chromaSubsampling?: ChromaSubsampling;
+  /** Opaque color behind transparent content. Defaults to `#ffffff`. */
+  background?: string;
+  /** Layout profile. Defaults to `web`, the browser-like profile used for components. */
+  cssProfile?: CssProfile;
 }
 
 /** Configuration whose lifetime matches an explicit renderer instance. */

@@ -595,6 +595,37 @@ pub fn subset(allocator: std.mem.Allocator, data: []const u8, requested_glyphs: 
     return output;
 }
 
+/// Borrowed `glyf`/`loca` view for outline consumers such as the raster
+/// backend. It reuses the same table directory and range validation as
+/// subsetting, so a glyph accepted for PDF embedding is read identically here.
+pub const GlyphOutlineTables = struct {
+    loca: []const u8,
+    glyf: []const u8,
+    long_loca: bool,
+    glyph_count: u16,
+
+    pub fn init(data: []const u8) Error!GlyphOutlineTables {
+        const metrics = try Metrics.parse(data);
+        const head_source = table(data, "head") orelse return Error.MissingRequiredTable;
+        const loca_source = table(data, "loca") orelse return Error.MissingRequiredTable;
+        const glyf_source = table(data, "glyf") orelse return Error.MissingRequiredTable;
+        if (head_source.len < 54) return Error.InvalidFont;
+        return .{
+            .loca = loca_source,
+            .glyf = glyf_source,
+            .long_loca = (try readI16(head_source, 50)) == 1,
+            .glyph_count = metrics.glyph_count,
+        };
+    }
+
+    /// Returns the raw glyph record; empty glyphs (such as U+0020) are valid.
+    pub fn glyphData(self: GlyphOutlineTables, glyph_id: u16) Error![]const u8 {
+        if (glyph_id >= self.glyph_count) return Error.InvalidFont;
+        const range = try glyphRange(self.loca, self.glyf, self.long_loca, glyph_id);
+        return self.glyf[range.start..range.end];
+    }
+};
+
 pub const Utf8Iterator = struct {
     bytes: []const u8,
     index: usize = 0,

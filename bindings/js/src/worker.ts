@@ -7,6 +7,7 @@
  */
 
 import type { PdfExtras } from "./attachments.js";
+import type { NormalizedImageOptions } from "./image.js";
 import { WasmBridge } from "./wasm.js";
 import { WasmRenderError } from "./errors.js";
 import type { NormalizedPage } from "./page.js";
@@ -33,12 +34,21 @@ interface RenderMessage {
   pageRules?: readonly SnapshotPageRule[];
 }
 
+/** Requests one image render; results reuse the `render-result` envelope. */
+interface RenderImageMessage {
+  type: "render-image";
+  id: number;
+  html: string;
+  image: NormalizedImageOptions;
+  cssProfile?: CssProfile;
+}
+
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 let bridgePromise: Promise<WasmBridge> | undefined;
 
 // Initialization and renders share the same promise so early render requests
 // wait for font registration instead of racing the native context.
-scope.addEventListener("message", (event: MessageEvent<InitMessage | RenderMessage>) => {
+scope.addEventListener("message", (event: MessageEvent<InitMessage | RenderMessage | RenderImageMessage>) => {
   const message = event.data;
   if (message.type === "init") {
     bridgePromise = WasmBridge.create(message.wasmUrl, message.fonts);
@@ -51,6 +61,22 @@ scope.addEventListener("message", (event: MessageEvent<InitMessage | RenderMessa
 
   if (!bridgePromise) {
     scope.postMessage({ type: "render-error", id: message.id, error: "Worker is not initialized" });
+    return;
+  }
+
+  if (message.type === "render-image") {
+    bridgePromise.then((bridge) => bridge.renderImage(message.html, message.image, message.cssProfile)).then(
+      (result) => {
+        scope.postMessage(
+          { type: "render-result", id: message.id, bytes: result.bytes, width: result.width, height: result.height, diagnostics: result.diagnostics },
+          [result.bytes.buffer],
+        );
+      },
+      (error: unknown) => scope.postMessage({
+        type: "render-error", id: message.id, error: errorMessage(error),
+        status: error instanceof WasmRenderError ? error.status : -21,
+      }),
+    );
     return;
   }
 

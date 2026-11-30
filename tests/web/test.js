@@ -416,7 +416,7 @@ function generatePdf(instance, html) {
     "pdf_result_free",
     "html2realpdf_abi_version",
   ]);
-  if (abiVersion() !== 2) throw new Error(`Unsupported WASM ABI version ${abiVersion()}`);
+  if (abiVersion() !== 3) throw new Error(`Unsupported WASM ABI version ${abiVersion()}`);
 
   const input = encoder.encode(html);
   const inputPtr = alloc(input.length);
@@ -1678,6 +1678,76 @@ packagePreviewButton.addEventListener("click", async () => {
     packageStatus.textContent = `Package preview failed: ${error instanceof Error ? error.message : String(error)}`;
   }
 });
+
+// ── Image export ──────────────────────────────────────────────────
+
+const imageFixtureSelect = document.querySelector("#image-fixture");
+const imageQualityInput = document.querySelector("#image-quality");
+const imageQualityValue = document.querySelector("#image-quality-value");
+const imageScaleSelect = document.querySelector("#image-scale");
+const imageRenderButton = document.querySelector("#image-render");
+const imageDownloadButton = document.querySelector("#image-download");
+const imageStatus = document.querySelector("#image-status");
+const imageOutput = document.querySelector("#image-output");
+let renderedImage;
+
+/** CSS content widths matching the fixtures' A4 PDF page boxes. */
+const imageFixtures = {
+  invoice: { label: "Colored invoice", source: () => complexInvoiceHtml, width: 698 },
+  analytics: { label: "Analytics report", source: () => analyticsReportHtml, width: 698, options: { fallback: "error" } },
+  operations: { label: "Rounded tables", source: () => roundedOperationsReportHtml, width: 698 },
+  presentation: { label: "Presentation deck", source: () => presentationDeckHtml, width: 1059 },
+  dom: { label: "DOM source element", source: () => document.querySelector("#package-source") },
+};
+
+function clearRenderedImage() {
+  renderedImage?.dispose();
+  renderedImage = undefined;
+  imageOutput.replaceChildren();
+  imageDownloadButton.disabled = true;
+}
+
+async function renderSelectedImage() {
+  const fixture = imageFixtures[imageFixtureSelect.value];
+  const quality = Number(imageQualityInput.value);
+  const scale = Number(imageScaleSelect.value);
+  clearRenderedImage();
+  imageRenderButton.disabled = true;
+  imageStatus.textContent = `Rendering ${fixture.label} to JPEG...`;
+  try {
+    const renderer = await getPackageRenderer();
+    const timed = await measure(() => renderer.renderImage(fixture.source(), {
+      quality,
+      scale,
+      ...(fixture.width ? { width: fixture.width } : {}),
+      ...fixture.options,
+    }));
+    renderedImage = timed.value;
+    const image = document.createElement("img");
+    image.src = renderedImage.createObjectURL();
+    image.alt = `${fixture.label} rendered as JPEG`;
+    image.width = renderedImage.width / scale;
+    image.dataset.width = String(renderedImage.width);
+    image.dataset.height = String(renderedImage.height);
+    imageOutput.replaceChildren(image);
+    imageDownloadButton.disabled = false;
+    const notes = renderedImage.diagnostics.length > 0 ? ` · ${renderedImage.diagnostics.length} diagnostic(s)` : "";
+    imageStatus.textContent = `${fixture.label}: ${renderedImage.width}×${renderedImage.height} px, ${formatBytes(renderedImage.toUint8Array().length)}, ${timed.durationMs.toFixed(1)} ms at ${Math.round(quality * 100)}% quality${notes}.`;
+  } catch (error) {
+    imageStatus.textContent = `Image render failed: ${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    imageRenderButton.disabled = false;
+  }
+}
+
+imageQualityInput.addEventListener("input", () => {
+  imageQualityValue.textContent = `${Math.round(Number(imageQualityInput.value) * 100)}%`;
+});
+imageRenderButton.addEventListener("click", () => void renderSelectedImage());
+imageDownloadButton.addEventListener("click", () => {
+  renderedImage?.download(`${imageFixtureSelect.value}-q${Math.round(Number(imageQualityInput.value) * 100)}.jpg`);
+});
+window.addEventListener("pagehide", () => renderedImage?.dispose());
 
 // ── Snapshot test runner ──────────────────────────────────────────
 

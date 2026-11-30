@@ -51,6 +51,7 @@
     "node": ">=20.16.0"
   },
   "devDependencies": {
+    "jpeg-js": "0.4.4",
     "pdfjs-dist": "5.4.624",
     "typescript": "^7.0.2"
   }

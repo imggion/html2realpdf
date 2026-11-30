@@ -43,7 +43,10 @@
 │   ├── paged_media.zig          @page margin-box counters and text commands
 │   ├── display_list.zig         paint command boundary
 │   ├── paint/                   command types, backgrounds, borders, effects, stacking boundary
-│   ├── image.zig                JPEG/PNG and Flate helpers
+│   ├── image.zig                JPEG/PNG and Flate helpers, RGBA PNG decoding for raster
+│   ├── raster.zig               display-list rasterizer (clips, layers, paints, text, images)
+│   ├── raster/                  path/stroke flattening, area coverage, glyf outlines, SVG paint
+│   ├── encode/jpeg.zig          baseline JFIF encoder with libjpeg quality scaling
 │   ├── svg.zig                  validated SVG shape/path vector lowering
 │   ├── pdf.zig                  PDF 1.7 writer and associated files
 │   ├── pdfa.zig                 PDF/A-3u policy, XMP and pinned ICC profile
@@ -51,7 +54,7 @@
 │   ├── render.zig               pipeline orchestration
 │   ├── wpt_subset_test.zig      pinned renderer-native WPT adaptations
 │   ├── robustness_test.zig      fuzz, OOM, and large-document gates
-│   ├── wasm.zig                 ABI v2
+│   ├── wasm.zig                 ABI v3 (PDF and image result handles)
 │   ├── root.zig                 public Zig exports
 │   └── main.zig                 native executable
 └── tests/

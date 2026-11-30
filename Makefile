@@ -68,6 +68,8 @@ test: test-wpt test-robustness
 	zig test src/display_list.zig
 	zig test src/pdf.zig
 	zig test src/pdfa.zig
+	zig test src/raster.zig
+	zig test src/encode/jpeg.zig
 	zig test src/render.zig
 	zig test src/css/properties.zig
 	zig test src/layout/fragmentation.zig
@@ -97,7 +99,7 @@ test-line-break:
 	zig build test-bidi-integration
 
 test-format:
-	zig fmt --check build.zig src/*.zig src/css/*.zig src/layout/*.zig src/paint/*.zig
+	zig fmt --check build.zig src/*.zig src/css/*.zig src/layout/*.zig src/paint/*.zig src/raster/*.zig src/encode/*.zig
 
 test-js:
 	npm --prefix bindings/js test

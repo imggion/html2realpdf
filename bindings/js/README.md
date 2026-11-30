@@ -31,6 +31,7 @@
 - [Vue](#vue)
 - [Preview](#preview)
 - [Page layouts](#page-layouts)
+- [Images](#images)
 - [PDF/A and attachments](#pdfa-and-attachments)
 - [Compliance](#compliance)
 - [Benchmark](#benchmark)
@@ -210,6 +211,42 @@ const pdf = await renderPdf(postcard, {
   page: { format: [148, 105], unit: "mm", margin: 8 },
 });
 ```
+
+## Images
+
+`renderImage()` takes the same sources and snapshot options as `renderPdf()`
+(elements, refs, HTML strings, `resourceResolver`, `resourcePolicy`,
+`mediaType`, `viewport`, `canvasToSvg`, ...) and returns a JPEG. The same
+layout and display list feed a rasterizer and JPEG encoder written in Zig,
+so text, borders, gradients, shadows, PNG images, canvases, and inline SVG
+charts all become pixels without a browser screenshot API.
+
+```ts
+import { renderImage } from "@imggion/html2realpdf";
+
+const image = await renderImage(chartRef, {
+  width: 800,      // CSS width; defaults to the element's rendered width
+  scale: 2,        // device pixels per CSS pixel (0.5–4), default 1
+  quality: 0.8,    // 0–1, default 0.8 = 80%, like canvas.toBlob
+  chromaSubsampling: "4:4:4", // default "4:2:0", or "4:4:4" when quality >= 0.9
+  background: "#ffffff",
+});
+image.width; image.height; // device pixels
+image.download("chart.jpg");
+image.dispose();
+```
+
+The image height follows the content, so a whole report becomes one tall
+image and page breaks are ignored. `quality` uses the libjpeg scale shared by
+Photoshop, Lightroom, and `canvas.toBlob`. Values outside 0–1 (for example
+`quality: 80`) throw a `RangeError` instead of being clamped; `0` encodes at
+the minimum quality (1%) and adds an `IMAGE_QUALITY_ADJUSTED` diagnostic.
+Output is limited to 16,777,216 pixels and a 4096 CSS pixel width. The
+default `cssProfile` for images is `web`.
+
+JPEG resources inside the page are converted to PNG during the browser
+snapshot. Link annotations have no pixel representation and are omitted.
+`createRenderer()` instances expose the same method as `renderer.renderImage()`.
 
 ## PDF/A and attachments
 

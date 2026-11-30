@@ -15,6 +15,9 @@ const paged_media = @import("paged_media.zig");
 const pdf = @import("pdf.zig");
 const font = @import("font.zig");
 const diagnostics = @import("diagnostics.zig");
+const geometry = @import("geometry.zig");
+const raster = @import("raster.zig");
+const jpeg = @import("encode/jpeg.zig");
 
 pub const Diagnostic = diagnostics.Diagnostic;
 pub const serializeDiagnostics = diagnostics.serialize;
@@ -80,12 +83,6 @@ pub fn renderHtml(
     const arena = arena_state.allocator();
     var diagnostic_list = try std.ArrayList(diagnostics.Diagnostic).initCapacity(arena, 0);
 
-    var tokens = try html.Tokenizer.tokenizeHtml(arena, source);
-    defer tokens.deinit(arena);
-
-    var document = try dom.Parser.parse(arena, source, tokens.items);
-    defer document.deinit(arena);
-
     const page_spec = if (options.custom_page_width_points != null and options.custom_page_height_points != null)
         pagination.PageSpec{
             .width_points = @max(options.custom_page_width_points.?, 1),
@@ -106,37 +103,13 @@ pub fn renderHtml(
         }
     }
 
-    const styles = try css.styleArrayFromDocumentWithContext(arena, &document, .{
-        .viewport_width = page_spec.contentWidthCssPx(),
-        .viewport_height = page_spec.contentHeightCssPx(),
-        .diagnostics = &diagnostic_list,
-    });
-    if (options.css_profile == .strict and diagnostic_list.items.len > 0) return Error.UnsupportedCss;
-    for (styles) |style| {
-        if (!style.layout_supported) return Error.UnsupportedDisplayLayout;
-        if ((style.display == .flex or style.display == .inlineFlex) and options.css_profile == .document) return Error.UnsupportedDisplayLayout;
-        if ((style.display == .grid or style.display == .inlineGrid) and options.css_profile == .document) return Error.UnsupportedDisplayLayout;
-        if (style.position != .static and options.css_profile == .document) return Error.UnsupportedPositionedLayout;
-        if (style.float_direction != .none and options.css_profile == .document) return Error.UnsupportedFloatLayout;
-        if (style.transform.len > 0 and options.css_profile == .document) return Error.UnsupportedTransform;
-        if (options.css_profile == .document and
-            (!std.ascii.eqlIgnoreCase(style.background_image, "none") or
-                !std.ascii.eqlIgnoreCase(style.box_shadow, "none") or
-                !std.ascii.eqlIgnoreCase(style.text_shadow, "none"))) return Error.UnsupportedPaintEffects;
-    }
-    var tree = try box.Builder.build(arena, &document, styles, document.root);
-    defer tree.deinit(arena);
-    try validateGlyphCoverage(&tree, options.font_registry);
-
-    var laid_out = try layout.layout(arena, &tree, &document, .{
-        .content_width = page_spec.contentWidthCssPx(),
-        .page_height = page_spec.contentHeightCssPx(),
-        .font_registry = options.font_registry,
-        .shaping_mode = if (options.css_profile == .document) .identity else .harfbuzz,
-        .atomic_inline_baselines = options.css_profile != .document,
-        .web_sizing = options.css_profile != .document,
+    var laid_out = try layoutSource(arena, source, .{
         .page_spec = page_spec,
+        .paged = true,
         .page_rules = options.page_rules,
+        .font_registry = options.font_registry,
+        .css_profile = options.css_profile,
+        .diagnostics = &diagnostic_list,
     });
     defer laid_out.deinit(arena);
 
@@ -153,7 +126,7 @@ pub fn renderHtml(
         laid_out.page_names.items,
         laid_out.blank_pages.items,
         options.font_registry,
-        if (options.css_profile == .document) .identity else .harfbuzz,
+        shapingMode(options.css_profile),
     );
 
     const temporary_pdf = try pdf.writeWithOptions(arena, &display, .{
@@ -161,7 +134,7 @@ pub fn renderHtml(
         .conformance = options.conformance,
         .attachments = options.attachments,
         .font_registry = options.font_registry,
-        .shaping_mode = if (options.css_profile == .document) .identity else .harfbuzz,
+        .shaping_mode = shapingMode(options.css_profile),
     });
     const owned_pdf = try output_allocator.dupe(u8, temporary_pdf);
     errdefer output_allocator.free(owned_pdf);
@@ -172,6 +145,160 @@ pub fn renderHtml(
         .page_count = pages.page_count,
         .diagnostics_json = diagnostics_json,
     };
+}
+
+/// Raster output limits enforced before layout or pixel allocation.
+pub const min_image_scale: f32 = 0.5;
+pub const max_image_scale: f32 = 4;
+pub const max_image_width_css: f32 = 4096;
+pub const max_image_pixels: usize = raster.max_output_pixels;
+
+pub const ImageFormat = enum { jpeg };
+pub const ChromaSubsampling = jpeg.ChromaSubsampling;
+
+pub const ImageOptions = struct {
+    format: ImageFormat = .jpeg,
+    /// CSS width of the canvas; the height follows the laid-out content.
+    width_css: f32 = 800,
+    /// Device pixels per CSS pixel.
+    scale: f32 = 1,
+    /// Encoder quality from 1 to 100 (libjpeg scale). Out-of-range values are
+    /// rejected rather than clamped so caller unit mistakes surface.
+    quality: u8 = 80,
+    subsampling: ChromaSubsampling = .@"4:2:0",
+    /// Opaque color under transparent content; JPEG has no alpha channel.
+    background: geometry.Color = geometry.Color.white,
+    font_registry: ?*const font.Registry = null,
+    css_profile: CssProfile = .web,
+};
+
+pub const ImageError = error{
+    InvalidImageWidth,
+    InvalidImageScale,
+    InvalidImageQuality,
+    OutputImageTooLarge,
+};
+
+pub const ImageResult = struct {
+    bytes: []u8,
+    width: usize,
+    height: usize,
+    diagnostics_json: []u8,
+
+    pub fn deinit(self: *ImageResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.bytes);
+        allocator.free(self.diagnostics_json);
+        self.* = undefined;
+    }
+};
+
+/// Renders HTML into one auto-height image through the same layout and
+/// display list as PDF output. Only the returned bytes and diagnostics are
+/// owned by `output_allocator`.
+pub fn renderHtmlToImage(
+    output_allocator: std.mem.Allocator,
+    source: []const u8,
+    options: ImageOptions,
+) !ImageResult {
+    if (!std.math.isFinite(options.width_css) or options.width_css < 1 or options.width_css > max_image_width_css) return ImageError.InvalidImageWidth;
+    if (!std.math.isFinite(options.scale) or options.scale < min_image_scale or options.scale > max_image_scale) return ImageError.InvalidImageScale;
+    if (options.quality < 1 or options.quality > 100) return ImageError.InvalidImageQuality;
+
+    var arena_state = std.heap.ArenaAllocator.init(output_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic_list = try std.ArrayList(diagnostics.Diagnostic).initCapacity(arena, 0);
+
+    const width_spec = pagination.PageSpec{
+        .width_points = options.width_css * geometry.css_px_to_pdf_points,
+        .height_points = options.width_css * geometry.css_px_to_pdf_points,
+    };
+    const laid_out = try layoutSource(arena, source, .{
+        .page_spec = width_spec,
+        .paged = false,
+        .font_registry = options.font_registry,
+        .css_profile = options.css_profile,
+        .diagnostics = &diagnostic_list,
+    });
+    const pages = try pagination.paginateAutoHeight(arena, &laid_out, width_spec);
+    const display = try display_list.build(arena, &pages);
+
+    const size = raster.pageSize(&display, 0, options.scale);
+    if (size.width > jpeg.max_dimension or size.height > jpeg.max_dimension or
+        size.width * size.height > max_image_pixels) return ImageError.OutputImageTooLarge;
+
+    const pixmap = try raster.renderPage(arena, &display, 0, .{
+        .scale = options.scale,
+        .font_registry = options.font_registry,
+        .shaping_mode = shapingMode(options.css_profile),
+        .diagnostics = &diagnostic_list,
+    });
+    const rgb = try raster.flattenToRgb(arena, pixmap, options.background);
+    const bytes = switch (options.format) {
+        .jpeg => try jpeg.encodeRgb(output_allocator, rgb, pixmap.width, pixmap.height, .{
+            .quality = options.quality,
+            .subsampling = options.subsampling,
+            .density_dpi = @intFromFloat(@round(96 * options.scale)),
+        }),
+    };
+    errdefer output_allocator.free(bytes);
+    const diagnostics_json = try diagnostics.serialize(output_allocator, diagnostic_list.items);
+    return .{ .bytes = bytes, .width = pixmap.width, .height = pixmap.height, .diagnostics_json = diagnostics_json };
+}
+
+fn shapingMode(profile: CssProfile) font.ShapingMode {
+    return if (profile == .document) .identity else .harfbuzz;
+}
+
+const LayoutRequest = struct {
+    page_spec: pagination.PageSpec,
+    /// False lays out continuously for auto-height raster pages.
+    paged: bool,
+    page_rules: []const PageRule = &.{},
+    font_registry: ?*const font.Registry,
+    css_profile: CssProfile,
+    diagnostics: *std.ArrayList(diagnostics.Diagnostic),
+};
+
+/// Parses, cascades, validates, and lays out `source` in the render arena.
+/// Shared by PDF and raster output so both consume the same fragments.
+fn layoutSource(arena: std.mem.Allocator, source: []const u8, request: LayoutRequest) !layout.LayoutDocument {
+    const tokens = try html.Tokenizer.tokenizeHtml(arena, source);
+    var document = try dom.Parser.parse(arena, source, tokens.items);
+    const page_spec = request.page_spec;
+
+    const styles = try css.styleArrayFromDocumentWithContext(arena, &document, .{
+        .viewport_width = page_spec.contentWidthCssPx(),
+        .viewport_height = page_spec.contentHeightCssPx(),
+        .diagnostics = request.diagnostics,
+    });
+    const profile = request.css_profile;
+    if (profile == .strict and request.diagnostics.items.len > 0) return Error.UnsupportedCss;
+    for (styles) |style| {
+        if (!style.layout_supported) return Error.UnsupportedDisplayLayout;
+        if ((style.display == .flex or style.display == .inlineFlex) and profile == .document) return Error.UnsupportedDisplayLayout;
+        if ((style.display == .grid or style.display == .inlineGrid) and profile == .document) return Error.UnsupportedDisplayLayout;
+        if (style.position != .static and profile == .document) return Error.UnsupportedPositionedLayout;
+        if (style.float_direction != .none and profile == .document) return Error.UnsupportedFloatLayout;
+        if (style.transform.len > 0 and profile == .document) return Error.UnsupportedTransform;
+        if (profile == .document and
+            (!std.ascii.eqlIgnoreCase(style.background_image, "none") or
+                !std.ascii.eqlIgnoreCase(style.box_shadow, "none") or
+                !std.ascii.eqlIgnoreCase(style.text_shadow, "none"))) return Error.UnsupportedPaintEffects;
+    }
+    const tree = try box.Builder.build(arena, &document, styles, document.root);
+    try validateGlyphCoverage(&tree, request.font_registry);
+
+    return layout.layout(arena, &tree, &document, .{
+        .content_width = page_spec.contentWidthCssPx(),
+        .page_height = if (request.paged) page_spec.contentHeightCssPx() else null,
+        .font_registry = request.font_registry,
+        .shaping_mode = shapingMode(profile),
+        .atomic_inline_baselines = profile != .document,
+        .web_sizing = profile != .document,
+        .page_spec = if (request.paged) page_spec else null,
+        .page_rules = request.page_rules,
+    });
 }
 
 fn validateGlyphCoverage(tree: *const box.BoxTree, registry: ?*const font.Registry) Error!void {
@@ -638,4 +765,52 @@ test "PDF/A rejects invalid native fonts and page rules before layout" {
     try std.testing.expectError(error.InvalidFont, renderHtml(allocator, "<p>x</p>", .{ .conformance = .@"pdfa-3u", .font_registry = &registry }));
     try std.testing.expectError(error.PdfaInvalidPageSize, renderHtml(allocator, "<p>x</p>", .{ .conformance = .@"pdfa-3u", .custom_page_width_points = std.math.inf(f32), .custom_page_height_points = 800 }));
     try std.testing.expectError(error.PdfaInvalidPageSize, renderHtml(allocator, "<p>x</p>", .{ .conformance = .@"pdfa-3u", .page_rules = &.{.{ .height_points = 14401 }} }));
+}
+
+test "render HTML into an auto-height JPEG" {
+    const allocator = std.testing.allocator;
+    var result = try renderHtmlToImage(
+        allocator,
+        "<div style='padding:20px;background:#2563eb;color:white;border-radius:12px'><h1 style='margin:0'>Image</h1><p style='margin:8px 0 0'>Rendered to pixels.</p></div>",
+        .{ .width_css = 320, .scale = 2 },
+    );
+    defer result.deinit(allocator);
+    try std.testing.expect(std.mem.startsWith(u8, result.bytes, &.{ 0xFF, 0xD8, 0xFF, 0xE0 }));
+    try std.testing.expectEqual(@as(usize, 640), result.width);
+    try std.testing.expect(result.height > 100 and result.height < 400);
+    try std.testing.expectEqualStrings("[]", result.diagnostics_json);
+}
+
+test "auto-height images ignore forced page breaks" {
+    const allocator = std.testing.allocator;
+    var result = try renderHtmlToImage(
+        allocator,
+        "<div style='height:40px'>one</div><div style='height:40px;break-before:page'>two</div>",
+        .{ .width_css = 100 },
+    );
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 80), result.height);
+}
+
+test "reject invalid raster options without clamping" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(ImageError.InvalidImageQuality, renderHtmlToImage(allocator, "<p>x</p>", .{ .quality = 0 }));
+    try std.testing.expectError(ImageError.InvalidImageQuality, renderHtmlToImage(allocator, "<p>x</p>", .{ .quality = 101 }));
+    try std.testing.expectError(ImageError.InvalidImageScale, renderHtmlToImage(allocator, "<p>x</p>", .{ .scale = 8 }));
+    try std.testing.expectError(ImageError.InvalidImageScale, renderHtmlToImage(allocator, "<p>x</p>", .{ .scale = std.math.nan(f32) }));
+    try std.testing.expectError(ImageError.InvalidImageWidth, renderHtmlToImage(allocator, "<p>x</p>", .{ .width_css = 5000 }));
+    try std.testing.expectError(ImageError.OutputImageTooLarge, renderHtmlToImage(allocator, "<div style='height:70000px'></div>", .{ .width_css = 100 }));
+}
+
+test "JPEG images inside HTML produce a raster diagnostic instead of an error" {
+    const allocator = std.testing.allocator;
+    const jpeg_bytes = [_]u8{ 0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x02, 0x00, 0x03, 0x03, 0x01, 0x11, 0x00 };
+    var encoded: [std.base64.standard.Encoder.calcSize(jpeg_bytes.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&encoded, &jpeg_bytes);
+    const source = try std.fmt.allocPrint(allocator, "<img src=\"data:image/jpeg;base64,{s}\" width=\"30\" height=\"20\">", .{encoded});
+    defer allocator.free(source);
+    var result = try renderHtmlToImage(allocator, source, .{ .width_css = 60 });
+    defer result.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, result.diagnostics_json, "\"code\":\"IMAGE_FORMAT_NOT_RASTERIZED\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.diagnostics_json, "\"phase\":\"raster\"") != null);
 }

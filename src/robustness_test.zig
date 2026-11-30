@@ -93,3 +93,41 @@ test "robustness: excessive nesting and CSS expansion return controlled errors" 
         .{ .css_profile = .web },
     ));
 }
+
+test "robustness: raster output limits and malformed inputs stay controlled" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.OutputImageTooLarge, render.renderHtmlToImage(
+        allocator,
+        "<div style='height:20000px'></div>",
+        .{ .width_css = 1000, .scale = 1 },
+    ));
+    try std.testing.expectError(error.InvalidImageScale, render.renderHtmlToImage(allocator, "<p>x</p>", .{ .scale = 0.25 }));
+    try std.testing.expectError(error.InvalidImageWidth, render.renderHtmlToImage(allocator, "<p>x</p>", .{ .width_css = 0 }));
+
+    var storage: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    try std.testing.expectError(error.OutOfMemory, render.renderHtmlToImage(fixed.allocator(), "<p>pixels</p>", .{}));
+
+    // Malformed PNG and SVG resources degrade to diagnostics, never traps.
+    var result = try render.renderHtmlToImage(
+        allocator,
+        "<img src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE=' width='20' height='20'>" ++
+            "<img src='data:image/svg+xml;base64,PHN2Zz48Zm9v' width='20' height='20'>",
+        .{ .width_css = 60 },
+    );
+    defer result.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, result.diagnostics_json, "\"phase\":\"raster\"") != null);
+
+    // Mutated markup must still rasterize or fail with an ordinary error.
+    var state: u64 = 0xbb67ae8584caa73b;
+    const alphabet = "<>/=\"' abcdivspnstyle:;#0123456789%-{}()";
+    for (0..64) |_| {
+        var bytes: [160]u8 = undefined;
+        for (&bytes) |*byte| {
+            state = state *% 6364136223846793005 +% 1442695040888963407;
+            byte.* = alphabet[@intCast((state >> 33) % alphabet.len)];
+        }
+        var mutated = render.renderHtmlToImage(allocator, &bytes, .{ .width_css = 120 }) catch continue;
+        mutated.deinit(allocator);
+    }
+}

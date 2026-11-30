@@ -30,10 +30,10 @@ framework dependency.
 11. `src/pdf.zig` writes compressed PDF 1.7 objects and xref data, including affine `cm` operators, axial/radial/mesh shadings, vector alpha-gradient bands, SVG and isolated-transparency Form XObjects, transformed clip paths, and transformed link bounds.
     Optional `src/pdfa.zig` supplies PDF/A-3u policy, XMP and the pinned ICC
     asset; `pdf.zig` owns associated files, Unicode names, IDs and resource dictionaries.
-12. `src/render.zig` owns one complete native render lifetime.
+12. `src/render.zig` owns one complete native render lifetime. `renderHtmlToImage` shares the HTML-to-layout stage with `renderHtml`, lays out without a fragmentainer, builds one auto-height page through `pagination.paginateAutoHeight`, rasterizes it with `src/raster.zig` (bands of analytic area coverage, clip stacks, isolated opacity layers, gradient ramps, blurred shadows, unhinted `glyf` text, PNG and validated SVG images), flattens over the background, and encodes with `src/encode/jpeg.zig`.
 13. `src/diagnostics.zig` defines structured phase-aware diagnostics shared by
     the native renderer and ABI.
-14. `src/wasm.zig` exposes ABI v2 contexts and independent result handles.
+14. `src/wasm.zig` exposes ABI v3 contexts and independent result handles for PDFs and images.
 15. `bindings/js/src/` snapshots browser input in an inert, deterministic
     media/viewport environment (with resolver-controlled stylesheets), resolves
     default and selected `@page` geometry into typed rules, and runs WASM in a
@@ -44,7 +44,9 @@ The local browser harness loads the package through a generated content-addresse
 runtime under `bindings/js/.browser-build/`; `manifest.json` binds one JS module
 graph to the exact WASM bytes produced by the same build.
 
-`build.zig` creates the native executable and WASM artifact and compiles pinned
+`build.zig` links native Linux libc artifacts with LLVM/LLD because newer
+glibc crt objects include `.sframe` relocations (`R_X86_64_PC64`) that the
+Zig 0.16 self-hosted linker rejects. It creates the native executable and WASM artifact and compiles pinned
 HarfBuzz `HB_TINY`, SheenBidi, and libunibreak objects for both targets. Noto
 Sans TTF assets are embedded from `src/assets/fonts`.
 Project and third-party license notices are consolidated in `LICENSE.md`; the
@@ -88,6 +90,12 @@ browser package build copies that file to `dist/LICENSE.md`.
   extraction/attachment/pixel checks and isolated 30-page timing/memory cases.
   It is part of `make test-release` and requires Java, Poppler, curl and unzip.
 
+- `bindings/js/test/image.test.mjs` decodes `renderImage` output with the
+  `jpeg-js` devDependency, checks quality monotonicity (size and PSNR),
+  libjpeg quantization tables, option validation, statuses `-7`/`-8`, and
+  determinism. `tests/web/e2e/image-render.spec.mjs` covers the React and
+  native image panels, recorded SSIM floors versus Chromium screenshots and
+  the PDF.js page of the same display list, and Node/browser byte identity.
 - `make test` runs every focused Zig module test, the pinned renderer-native WPT subset, deterministic parser/resource/large-document robustness gates, Unicode case mapping, and linked HarfBuzz, bidi, and line-break gates.
 - `make test-wpt` isolates the three upstream scenarios documented in
   `tests/wpt/README.md`; `make test-robustness` runs its 512-case mutation corpus

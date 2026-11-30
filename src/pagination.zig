@@ -159,6 +159,49 @@ pub fn paginateWithRules(
     };
 }
 
+/// Places every fragment on one page whose height follows the laid-out
+/// content, for raster output. `layout` must have run without a
+/// fragmentainer (`page_height = null`), so no fragment crosses a boundary.
+pub fn paginateAutoHeight(
+    allocator: std.mem.Allocator,
+    document: *const layout.LayoutDocument,
+    width_spec: PageSpec,
+) !PagedDocument {
+    var fragments = try std.ArrayList(PagedFragment).initCapacity(allocator, document.fragments.items.len);
+    errdefer fragments.deinit(allocator);
+    var content_height = document.content_height;
+    for (document.fragments.items) |fragment| {
+        var bottom = fragment.rect.bottom();
+        if (fragment.clip_rect) |clip| bottom = @min(bottom, clip.bottom());
+        if (std.math.isFinite(bottom)) content_height = @max(content_height, bottom);
+        fragments.appendAssumeCapacity(.{ .page_index = 0, .fragment = fragment });
+    }
+    const spec = width_spec.fitContent(@ceil(content_height - epsilon));
+    var page_specs = try std.ArrayList(PageSpec).initCapacity(allocator, 1);
+    errdefer page_specs.deinit(allocator);
+    page_specs.appendAssumeCapacity(spec);
+    return .{
+        .fragments = fragments,
+        .page_specs = page_specs,
+        .page_count = 1,
+        .page_spec = spec,
+    };
+}
+
+test "auto-height pagination keeps one page sized to the content" {
+    const allocator = std.testing.allocator;
+    var source = try std.ArrayList(layout.Fragment).initCapacity(allocator, 2);
+    defer source.deinit(allocator);
+    try source.append(allocator, .{ .kind = .box, .source_box = 0, .rect = .{ .y = 0, .width = 100, .height = 2500 } });
+    try source.append(allocator, .{ .kind = .text, .source_box = 1, .rect = .{ .y = 2490, .width = 20, .height = 30 }, .text = "end" });
+    const continuous = layout.LayoutDocument{ .fragments = source, .content_width = 100, .content_height = 2500 };
+    var paged = try paginateAutoHeight(allocator, &continuous, .{ .width_points = 75, .height_points = 75 });
+    defer paged.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), paged.page_count);
+    try std.testing.expectApproxEqAbs(@as(f32, 2520), paged.page_spec.contentHeightCssPx(), 0.01);
+    for (paged.fragments.items) |fragment| try std.testing.expectEqual(@as(usize, 0), fragment.page_index);
+}
+
 test "fixed fragments repeat at page-relative coordinates" {
     const allocator = std.testing.allocator;
     var source = try std.ArrayList(layout.Fragment).initCapacity(allocator, 2);

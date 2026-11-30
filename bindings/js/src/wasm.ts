@@ -6,11 +6,12 @@
 
 import type { PdfExtras } from "./attachments.js";
 import { WasmRenderError } from "./errors.js";
+import type { NormalizedImageOptions } from "./image.js";
 import type { NormalizedPage } from "./page.js";
 import type { CssProfile, Diagnostic, FontRegistration, PdfMetadata } from "./types.js";
 import type { SnapshotPageMarginBox, SnapshotPageRule } from "./snapshot.js";
 
-const EXPECTED_ABI_VERSION = 2;
+const EXPECTED_ABI_VERSION = 3;
 /** Internal status: the instance must be discarded without further WASM calls. */
 export const WASM_TRAP_STATUS = -23;
 
@@ -58,12 +59,29 @@ interface WasmExports {
   pdf_result_diagnostics_ptr(handle: number): number;
   pdf_result_diagnostics_len(handle: number): number;
   pdf_result_free(handle: number): void;
+  render_html_to_image_with_context_json_options(
+    context: number,
+    pointer: number,
+    length: number,
+    optionsPointer: number,
+    optionsLength: number,
+  ): number;
+  image_result_width(handle: number): number;
+  image_result_height(handle: number): number;
 }
 
 /** Owned JavaScript result copied out of WASM memory. */
 export interface WasmRenderResult {
   bytes: Uint8Array;
   pageCount: number;
+  diagnostics: Diagnostic[];
+}
+
+/** Owned encoded image copied out of WASM memory. */
+export interface WasmImageResult {
+  bytes: Uint8Array;
+  width: number;
+  height: number;
   diagnostics: Diagnostic[];
 }
 
@@ -116,6 +134,66 @@ export class WasmBridge {
 
   /** Serializes render options, invokes the native renderer, and returns owned output. */
   render(html: string, page: NormalizedPage, metadata?: PdfMetadata, cssProfile: CssProfile = "document", marginBoxes?: readonly SnapshotPageMarginBox[], pageRules?: readonly SnapshotPageRule[], extras?: PdfExtras): WasmRenderResult {
+    return this.invoke(
+      html,
+      (copy) => {
+        const attachments = extras?.attachments?.map(({ data, ...metadataFields }) => ({
+          ...metadataFields, dataPointer: copy(data), dataLength: data.byteLength,
+        }));
+        return {
+          pageWidthPoints: page.widthPoints,
+          pageHeightPoints: page.heightPoints,
+          marginTopPoints: page.marginTopPoints,
+          marginRightPoints: page.marginRightPoints,
+          marginBottomPoints: page.marginBottomPoints,
+          marginLeftPoints: page.marginLeftPoints,
+          cssProfile, marginBoxes, pageRules,
+          conformance: extras?.conformance,
+          attachments,
+          metadata: metadata ? {
+            ...metadata,
+            keywords: Array.isArray(metadata.keywords) ? metadata.keywords.join(", ") : metadata.keywords,
+          } : undefined,
+        };
+      },
+      (input, inputLength, options, optionsLength) => this.exports.render_html_to_pdf_with_context_json_options(
+        this.context, input, inputLength, options, optionsLength,
+      ),
+      (handle, bytes, diagnostics) => ({ bytes, pageCount: this.exports.pdf_result_page_count(handle), diagnostics }),
+    );
+  }
+
+  /**
+   * Renders one auto-height image. `image.quality` must already be the
+   * encoder's 1...100 integer; the native side rejects anything else.
+   */
+  renderImage(html: string, image: NormalizedImageOptions, cssProfile: CssProfile = "web"): WasmImageResult {
+    return this.invoke(
+      html,
+      () => ({ cssProfile, image }),
+      (input, inputLength, options, optionsLength) => this.exports.render_html_to_image_with_context_json_options(
+        this.context, input, inputLength, options, optionsLength,
+      ),
+      (handle, bytes, diagnostics) => ({
+        bytes,
+        width: this.exports.image_result_width(handle),
+        height: this.exports.image_result_height(handle),
+        diagnostics,
+      }),
+    );
+  }
+
+  /**
+   * Shared result-handle lifecycle: copy inputs into WASM, call the
+   * renderer, copy owned output out, then free the handle and every input
+   * allocation (unless a trap discarded the instance).
+   */
+  private invoke<T>(
+    html: string,
+    buildOptions: (copy: (bytes: Uint8Array) => number) => object,
+    call: (inputPointer: number, inputLength: number, optionsPointer: number, optionsLength: number) => number,
+    read: (handle: number, bytes: Uint8Array, diagnostics: Diagnostic[]) => T,
+  ): T {
     if (this.disposed) throw new WasmRenderError("WASM bridge has been disposed", -15);
     const allocations: { pointer: number; length: number }[] = [];
     const copy = (bytes: Uint8Array): number => {
@@ -128,51 +206,26 @@ export class WasmBridge {
     };
     let resultHandle = 0;
     try {
-      const attachments = extras?.attachments?.map(({ data, ...metadata }) => ({
-        ...metadata, dataPointer: copy(data), dataLength: data.byteLength,
-      }));
+      const options = buildOptions(copy);
       const input = this.encoder.encode(html);
       const inputPointer = copy(input);
-      const renderOptions = this.encoder.encode(JSON.stringify({
-        pageWidthPoints: page.widthPoints,
-        pageHeightPoints: page.heightPoints,
-        marginTopPoints: page.marginTopPoints,
-        marginRightPoints: page.marginRightPoints,
-        marginBottomPoints: page.marginBottomPoints,
-        marginLeftPoints: page.marginLeftPoints,
-        cssProfile, marginBoxes, pageRules,
-        conformance: extras?.conformance,
-        attachments,
-        metadata: metadata ? {
-          ...metadata,
-          keywords: Array.isArray(metadata.keywords) ? metadata.keywords.join(", ") : metadata.keywords,
-        } : undefined,
-      }));
+      const renderOptions = this.encoder.encode(JSON.stringify(options));
       const optionsPointer = copy(renderOptions);
-      resultHandle = this.exports.render_html_to_pdf_with_context_json_options(
-        this.context,
-        inputPointer,
-        input.length,
-        optionsPointer,
-        renderOptions.length,
-      );
+      resultHandle = call(inputPointer, input.length, optionsPointer, renderOptions.length);
       if (resultHandle === 0) throw new WasmRenderError("WASM result allocation failed", -12);
 
       const status = this.exports.pdf_result_status(resultHandle);
       if (status !== 0) {
         const detail = this.readResultString(resultHandle, "error");
-        throw new WasmRenderError(detail || `WASM PDF rendering failed with status ${status}`, status);
+        throw new WasmRenderError(detail || `WASM rendering failed with status ${status}`, status);
       }
 
       const pointer = this.exports.pdf_result_data_ptr(resultHandle);
       const length = this.exports.pdf_result_data_len(resultHandle);
-      if (pointer === 0 || length === 0) throw new WasmRenderError("WASM returned an empty PDF", -13);
+      if (pointer === 0 || length === 0) throw new WasmRenderError("WASM returned an empty result", -13);
 
-      return {
-        bytes: new Uint8Array(this.exports.memory.buffer, pointer, length).slice(),
-        pageCount: this.exports.pdf_result_page_count(resultHandle),
-        diagnostics: this.readDiagnostics(resultHandle),
-      };
+      const bytes = new Uint8Array(this.exports.memory.buffer, pointer, length).slice();
+      return read(resultHandle, bytes, this.readDiagnostics(resultHandle));
     } catch (error) {
       return this.rethrow(error);
     } finally {

@@ -43,10 +43,10 @@ pub fn append(
         });
         return;
     }
-    if (border.top > 0 and paint.top_style != .none) try appendLine(allocator, commands, page_index, .{ .x = rect.x, .y = rect.y }, .{ .x = rect.x + rect.width, .y = rect.y }, border.top, paint.top_color, paint.top_style);
-    if (border.right > 0 and paint.right_style != .none) try appendLine(allocator, commands, page_index, .{ .x = rect.x + rect.width, .y = rect.y }, .{ .x = rect.x + rect.width, .y = rect.y + rect.height }, border.right, paint.right_color, paint.right_style);
-    if (border.bottom > 0 and paint.bottom_style != .none) try appendLine(allocator, commands, page_index, .{ .x = rect.x, .y = rect.y + rect.height }, .{ .x = rect.x + rect.width, .y = rect.y + rect.height }, border.bottom, paint.bottom_color, paint.bottom_style);
-    if (border.left > 0 and paint.left_style != .none) try appendLine(allocator, commands, page_index, .{ .x = rect.x, .y = rect.y }, .{ .x = rect.x, .y = rect.y + rect.height }, border.left, paint.left_color, paint.left_style);
+    if (border.top > 0 and paint.top_style != .none) try appendBorderSide(allocator, commands, page_index, .{ .x = rect.x, .y = rect.y }, .{ .x = rect.x + rect.width, .y = rect.y }, border.top, paint.top_color, paint.top_style, .{ .side = .top, .border_box = rect, .widths = border });
+    if (border.right > 0 and paint.right_style != .none) try appendBorderSide(allocator, commands, page_index, .{ .x = rect.x + rect.width, .y = rect.y }, .{ .x = rect.x + rect.width, .y = rect.y + rect.height }, border.right, paint.right_color, paint.right_style, .{ .side = .right, .border_box = rect, .widths = border });
+    if (border.bottom > 0 and paint.bottom_style != .none) try appendBorderSide(allocator, commands, page_index, .{ .x = rect.x, .y = rect.y + rect.height }, .{ .x = rect.x + rect.width, .y = rect.y + rect.height }, border.bottom, paint.bottom_color, paint.bottom_style, .{ .side = .bottom, .border_box = rect, .widths = border });
+    if (border.left > 0 and paint.left_style != .none) try appendBorderSide(allocator, commands, page_index, .{ .x = rect.x, .y = rect.y }, .{ .x = rect.x, .y = rect.y + rect.height }, border.left, paint.left_color, paint.left_style, .{ .side = .left, .border_box = rect, .widths = border });
 }
 
 pub fn appendRectOutline(
@@ -61,6 +61,30 @@ pub fn appendRectOutline(
     try appendLine(allocator, commands, page_index, .{ .x = rect.x + rect.width, .y = rect.y }, .{ .x = rect.x + rect.width, .y = rect.y + rect.height }, width, color, .solid);
     try appendLine(allocator, commands, page_index, .{ .x = rect.x + rect.width, .y = rect.y + rect.height }, .{ .x = rect.x, .y = rect.y + rect.height }, width, color, .solid);
     try appendLine(allocator, commands, page_index, .{ .x = rect.x, .y = rect.y + rect.height }, .{ .x = rect.x, .y = rect.y }, width, color, .solid);
+}
+
+fn appendBorderSide(
+    allocator: std.mem.Allocator,
+    commands: *std.ArrayList(types.PageCommand),
+    page_index: usize,
+    from: geometry.Point,
+    to: geometry.Point,
+    width: f32,
+    color: geometry.Color,
+    style: box.BorderStyle,
+    side: types.BorderSide,
+) !void {
+    try commands.append(allocator, .{
+        .page_index = page_index,
+        .command = .{ .stroke_line = .{
+            .from = from,
+            .to = to,
+            .width = width,
+            .color = color,
+            .style = style,
+            .border_side = side,
+        } },
+    });
 }
 
 pub fn appendLine(

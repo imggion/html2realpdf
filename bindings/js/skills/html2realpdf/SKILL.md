@@ -1,6 +1,6 @@
 ---
 name: html2realpdf
-description: Integrate and troubleshoot @imggion/html2realpdf in browser TypeScript or JavaScript projects. Use when rendering HTML strings, DOM elements, or React-compatible refs to selectable PDFs; designing production HTML and CSS templates; configuring deterministic A4 layouts, pagination, cards, tables, legends, resources, fonts, SVG, or canvas output; diagnosing clipped content, blank pages, or alignment issues; previewing, downloading, or exporting PDFs; inspecting diagnostics; or migrating supported html2pdf.js chains.
+description: Integrate and troubleshoot @imggion/html2realpdf in browser TypeScript or JavaScript projects. Use when rendering HTML strings, DOM elements, or React-compatible refs to selectable PDFs or to JPEG images with renderImage; designing production HTML and CSS templates; configuring deterministic A4 layouts, pagination, cards, tables, legends, resources, fonts, SVG, or canvas output; diagnosing clipped content, blank pages, or alignment issues; previewing, downloading, or exporting PDFs; inspecting diagnostics; or migrating supported html2pdf.js chains.
 ---
 
 # Use html2realpdf
@@ -19,6 +19,8 @@ browser. Do not deep-import `dist` files or construct exported result classes.
 - Use `renderPdf` for convenient page-lifetime rendering.
 - Use `createRenderer` for repeated renders, custom fonts, explicit Worker
   selection, or deterministic disposal.
+- Use `renderImage` (or `renderer.renderImage`) for a JPEG of a component or
+  a whole page; see "Render images" below.
 - Use the default export only when adapting a supported html2pdf.js chain.
 - Prefer a mounted `Element` or ref-shaped `{ current }` value when computed
   styles, form state, pseudo-elements, canvas pixels, or Shadow DOM matter.
@@ -373,6 +375,35 @@ Configure `pageBreak` with selector strings or arrays in `before`, `after`, and
 `avoid`. Set `avoidAll: true` to apply `break-inside: avoid` globally. Set
 `legacy: true` to honor `.html2pdf__page-break`. Authored inline `!important`
 break declarations retain precedence.
+
+### Render images
+
+`renderImage(source, options)` accepts the same sources and snapshot/resource
+options as `renderPdf` (except `page`, `pageBreak`, `metadata`,
+`conformance`, `attachments`, and `enableLinks`) and returns a
+`RenderedImage` with `bytes`, `width`, `height`, `mimeType`, `diagnostics`,
+`toBlob()`, `toDataURL()`, `createObjectURL()`, `download()`, and `dispose()`.
+
+| Option | Values and default | Use |
+| --- | --- | --- |
+| `width` | 1–4096 CSS px; element width for Element/ref, `viewport.width` or 800 for strings | Canvas width. Height always follows the content; page breaks do not apply. |
+| `scale` | 0.5–4; `1` | Device pixels per CSS pixel (use `2` for retina-sharp output). |
+| `quality` | 0–1; `0.8` | JPEG quality on the `canvas.toBlob` scale. Out-of-range values throw `RangeError` (do not pass `80`); `0` encodes at 1% with an `IMAGE_QUALITY_ADJUSTED` diagnostic. |
+| `chromaSubsampling` | `"4:2:0"` or `"4:4:4"`; `4:4:4` when `quality >= 0.9`, else `4:2:0` | Prefer `4:4:4` for small colored text. |
+| `background` | CSS color; `"#ffffff"` | Opaque color behind transparent content. |
+| `cssProfile` | `"web"` (default for images), `"document"`, or `"strict"` | Same profiles as PDF rendering. |
+| `format` | `"jpeg"` | The only encoder; other values throw. |
+
+```ts
+const image = await renderImage(cardRef, { scale: 2, quality: 0.85 });
+previewImg.src = image.createObjectURL(); // revoked by image.dispose()
+downloadButton.onclick = () => image.download("card.jpg");
+```
+
+Inline SVG charts, canvases, gradients, shadows, and PNG images rasterize
+natively. JPEG resources are converted to PNG during the browser snapshot.
+Outputs above 16,777,216 pixels fail with `WasmRenderError` status `-8`; very
+long documents at high scale may need a smaller `scale` or `width`.
 
 ### Preview options
 

@@ -152,6 +152,86 @@ pub fn decodePngDataUrl(allocator: std.mem.Allocator, source: []const u8) !Png {
     };
 }
 
+/// Straight-alpha RGBA8 pixels used by the raster backend.
+pub const Rgba = struct {
+    pixels: []u8,
+    width: u32,
+    height: u32,
+
+    pub fn deinit(self: *Rgba, allocator: std.mem.Allocator) void {
+        allocator.free(self.pixels);
+        self.* = undefined;
+    }
+};
+
+/// Decodes an 8-bit, non-interlaced PNG data URL to RGBA8. The PDF path keeps
+/// using `decodePngDataUrl`, which preserves opaque scanlines compressed.
+pub fn decodePngRgbaDataUrl(allocator: std.mem.Allocator, source: []const u8) !Rgba {
+    const bytes = try decodeBase64DataUrl(allocator, source, "data:image/png;base64,");
+    defer allocator.free(bytes);
+    if (bytes.len < 33 or !std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1A\n")) return Error.InvalidPng;
+
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var bit_depth: u8 = 0;
+    var color_type: u8 = 0;
+    var idat = std.Io.Writer.Allocating.init(allocator);
+    defer idat.deinit();
+    var offset: usize = 8;
+    while (offset + 12 <= bytes.len) {
+        const length = std.mem.readInt(u32, bytes[offset..][0..4], .big);
+        const chunk_end = std.math.add(usize, offset + 12, length) catch return Error.InvalidPng;
+        if (chunk_end > bytes.len) return Error.InvalidPng;
+        const chunk_type = bytes[offset + 4 .. offset + 8];
+        const data = bytes[offset + 8 .. offset + 8 + length];
+        if (std.mem.eql(u8, chunk_type, "IHDR")) {
+            if (data.len != 13) return Error.InvalidPng;
+            width = std.mem.readInt(u32, data[0..4], .big);
+            height = std.mem.readInt(u32, data[4..8], .big);
+            bit_depth = data[8];
+            color_type = data[9];
+            if (data[10] != 0 or data[11] != 0 or data[12] != 0) return Error.UnsupportedImage;
+        } else if (std.mem.eql(u8, chunk_type, "IDAT")) {
+            try idat.writer.writeAll(data);
+        } else if (std.mem.eql(u8, chunk_type, "IEND")) {
+            break;
+        }
+        offset = chunk_end;
+    }
+    if (width == 0 or height == 0 or bit_depth != 8 or idat.writer.end == 0) return Error.InvalidPng;
+    const pixel_count = std.math.mul(usize, width, height) catch return Error.ImageTooLarge;
+    if (pixel_count > max_png_pixels) return Error.ImageTooLarge;
+    const components: u8 = switch (color_type) {
+        0 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        else => return Error.UnsupportedImage,
+    };
+
+    const stride = std.math.mul(usize, width, components) catch return Error.InvalidPng;
+    const filtered_len = std.math.mul(usize, height, stride + 1) catch return Error.InvalidPng;
+    const filtered = try inflateZlib(allocator, idat.written(), filtered_len);
+    defer allocator.free(filtered);
+    const decoded = try allocator.alloc(u8, stride * height);
+    defer allocator.free(decoded);
+    try unfilterPng(decoded, filtered, @intCast(width), @intCast(height), components);
+
+    const pixels = try allocator.alloc(u8, pixel_count * 4);
+    errdefer allocator.free(pixels);
+    for (0..pixel_count) |index| {
+        const source_pixel = decoded[index * components ..][0..components];
+        const target = pixels[index * 4 ..][0..4];
+        switch (components) {
+            1 => target.* = .{ source_pixel[0], source_pixel[0], source_pixel[0], 255 },
+            2 => target.* = .{ source_pixel[0], source_pixel[0], source_pixel[0], source_pixel[1] },
+            3 => target.* = .{ source_pixel[0], source_pixel[1], source_pixel[2], 255 },
+            else => target.* = .{ source_pixel[0], source_pixel[1], source_pixel[2], source_pixel[3] },
+        }
+    }
+    return .{ .pixels = pixels, .width = width, .height = height };
+}
+
 fn decodeBase64DataUrl(allocator: std.mem.Allocator, source: []const u8, prefix: []const u8) ![]u8 {
     if (!std.mem.startsWith(u8, source, prefix)) return Error.UnsupportedImage;
     const encoded = source[prefix.len..];
