@@ -1,6 +1,6 @@
 {
   "name": "@imggion/html2realpdf",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "HTML to real, selectable PDF and JPEG rendering in the browser and Node, powered by Zig and WebAssembly",
   "type": "module",
   "main": "./dist/index.js",
