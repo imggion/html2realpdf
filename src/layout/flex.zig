@@ -121,7 +121,7 @@ pub fn layout(
     const reverse_main = style.flex_direction.isReverse() != (row_axis and style.direction == .rtl);
     var fragmented_main = main_size;
     for (lines.items) |line| {
-        fragmented_main = @max(fragmented_main, positionLineItems(
+        fragmented_main = @max(fragmented_main, try positionLineItems(
             state,
             items.items[line.start .. line.start + line.count],
             line,
@@ -476,7 +476,7 @@ fn positionLineItems(
     reverse_main: bool,
     justify: box.JustifyContent,
     container_align: box.AlignItems,
-) f32 {
+) !f32 {
     const free = main_size - line.main_sum;
     const distribution = justifyDistribution(justify, free, items.len);
     const between = gap + distribution.between;
@@ -545,7 +545,7 @@ fn positionLineItems(
         const target_y = if (row_axis) content.y + line.cross_position + cross_offset else content.y + item.main_position;
         const shift_x = target_x - item.rect.x;
         const shift_y = target_y - item.rect.y;
-        floats.shiftFragments(state.fragments.items[item.fragment_start..item.fragment_end], shift_x, shift_y);
+        try floats.shiftFragments(state.side_allocator, state.fragments.items[item.fragment_start..item.fragment_end], shift_x, shift_y);
         item.rect.x = target_x;
         item.rect.y = target_y;
     }

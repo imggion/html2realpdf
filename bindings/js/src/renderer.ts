@@ -5,21 +5,36 @@
  */
 
 import { UnsupportedEnvironmentError, WasmRenderError } from "./errors.js";
+import { DEFAULT_IMAGE_WIDTH, normalizeImageOptions, RenderedImage, type NormalizedImageOptions } from "./image.js";
 import { normalizePage, type NormalizedPage } from "./page.js";
 import { PdfDocument } from "./pdf-document.js";
-import { snapshotSource, type SnapshotOptions, type SnapshotPageMarginBox, type SnapshotPageRule } from "./snapshot.js";
-import type { CssProfile, FontRegistration, HtmlSource, PageBreakRules, PdfMetadata, RendererInit, RenderOptions } from "./types.js";
+import { snapshotSource, type SnapshotOptions, type SnapshotPageMarginBox, type SnapshotPageRule, type SnapshotResult } from "./snapshot.js";
+import type { CssProfile, Diagnostic, FontRegistration, HtmlSource, ImageRenderOptions, PageBreakRules, PdfMetadata, RendererInit, RenderOptions } from "./types.js";
 import { preparePdfExtras, type PdfExtras } from "./attachments.js";
-import { WASM_TRAP_STATUS, WasmBridge, type WasmRenderResult } from "./wasm.js";
+import { WASM_TRAP_STATUS, WasmBridge, type WasmImageResult, type WasmRenderResult } from "./wasm.js";
+
+/**
+ * Turns a public source into the HTML the core renders. Not part of the
+ * public API: the browser snapshots live DOM state; Node prepares strings
+ * (see `node-source.ts`) and checks core diagnostics against the caller's
+ * policies after the render.
+ */
+export interface SourcePreparation {
+  prepare(source: HtmlSource, options: SnapshotOptions): Promise<SnapshotResult>;
+  check?(diagnostics: readonly Diagnostic[], options: SnapshotOptions): void;
+}
+
+const browserPreparation: SourcePreparation = { prepare: snapshotSource };
 
 /** Common ownership boundary for main-thread and Worker WASM contexts. */
-interface Backend {
+export interface Backend {
   render(html: string, page: NormalizedPage, metadata?: PdfMetadata, cssProfile?: CssProfile, marginBoxes?: readonly SnapshotPageMarginBox[], pageRules?: readonly SnapshotPageRule[], signal?: AbortSignal, extras?: PdfExtras): Promise<WasmRenderResult>;
+  renderImage(html: string, image: NormalizedImageOptions, cssProfile: CssProfile, signal?: AbortSignal): Promise<WasmImageResult>;
   dispose(): void;
 }
 
-/** Executes the synchronous bridge on the caller's browser thread. */
-class MainThreadBackend implements Backend {
+/** Executes the synchronous bridge on the caller's thread. */
+export class MainThreadBackend implements Backend {
   constructor(private readonly bridge: WasmBridge) {}
 
   render(html: string, page: NormalizedPage, metadata?: PdfMetadata, cssProfile?: CssProfile, marginBoxes?: readonly SnapshotPageMarginBox[], pageRules?: readonly SnapshotPageRule[], signal?: AbortSignal, extras?: PdfExtras): Promise<WasmRenderResult> {
@@ -27,14 +42,28 @@ class MainThreadBackend implements Backend {
     return Promise.resolve(this.bridge.render(html, page, metadata, cssProfile, marginBoxes, pageRules, extras));
   }
 
+  renderImage(html: string, image: NormalizedImageOptions, cssProfile: CssProfile, signal?: AbortSignal): Promise<WasmImageResult> {
+    if (signal?.aborted) return Promise.reject(abortReason(signal));
+    return Promise.resolve(this.bridge.renderImage(html, image, cssProfile));
+  }
+
   dispose(): void {
     this.bridge.dispose();
   }
 }
 
+/** Raw Worker result fields shared by PDF and image renders. */
+interface WorkerResultMessage {
+  bytes: ArrayBuffer | Uint8Array;
+  pageCount?: number;
+  width?: number;
+  height?: number;
+  diagnostics?: unknown;
+}
+
 /** Caller state retained while a Worker render is in flight. */
 interface PendingRender {
-  resolve: (result: WasmRenderResult) => void;
+  resolve: (result: WorkerResultMessage) => void;
   reject: (error: unknown) => void;
   removeAbort?: () => void;
 }
@@ -77,6 +106,30 @@ class WorkerBackend implements Backend {
   }
 
   async render(html: string, page: NormalizedPage, metadata?: PdfMetadata, cssProfile?: CssProfile, marginBoxes?: readonly SnapshotPageMarginBox[], pageRules?: readonly SnapshotPageRule[], signal?: AbortSignal, extras?: PdfExtras): Promise<WasmRenderResult> {
+    const result = await this.request(
+      { type: "render", html, page, metadata, cssProfile, marginBoxes, pageRules, extras },
+      extras?.attachments?.map((attachment) => attachment.data.buffer) ?? [],
+      signal,
+    );
+    return {
+      bytes: new Uint8Array(result.bytes),
+      pageCount: result.pageCount ?? 0,
+      diagnostics: Array.isArray(result.diagnostics) ? result.diagnostics : [],
+    };
+  }
+
+  async renderImage(html: string, image: NormalizedImageOptions, cssProfile: CssProfile, signal?: AbortSignal): Promise<WasmImageResult> {
+    const result = await this.request({ type: "render-image", html, image, cssProfile }, [], signal);
+    return {
+      bytes: new Uint8Array(result.bytes),
+      width: result.width ?? 0,
+      height: result.height ?? 0,
+      diagnostics: Array.isArray(result.diagnostics) ? result.diagnostics : [],
+    };
+  }
+
+  /** Posts one request after initialization and resolves its raw result. */
+  private async request(message: Record<string, unknown>, transfer: Transferable[], signal?: AbortSignal): Promise<WorkerResultMessage> {
     if (this.disposed) throw this.failure;
     if (signal?.aborted) throw abortReason(signal);
     await this.ready;
@@ -84,7 +137,7 @@ class WorkerBackend implements Backend {
     if (signal?.aborted) throw abortReason(signal);
 
     const id = this.nextId++;
-    return new Promise<WasmRenderResult>((resolve, reject) => {
+    return new Promise<WorkerResultMessage>((resolve, reject) => {
       const pending: PendingRender = { resolve, reject };
       if (signal) {
         const onAbort = () => {
@@ -96,8 +149,7 @@ class WorkerBackend implements Backend {
       }
       this.pending.set(id, pending);
       try {
-        this.worker.postMessage({ type: "render", id, html, page, metadata, cssProfile, marginBoxes, pageRules, extras },
-          extras?.attachments?.map((attachment) => attachment.data.buffer) ?? []);
+        this.worker.postMessage({ ...message, id }, transfer);
       } catch (error) {
         this.pending.delete(id);
         pending.removeAbort?.();
@@ -136,13 +188,10 @@ class WorkerBackend implements Backend {
     pending.removeAbort?.();
 
     if (message.type === "render-error") {
-      pending.reject(new WasmRenderError(message.error, -21));
+      // Input-limit and option statuses stay distinguishable from Worker failures.
+      pending.reject(new WasmRenderError(message.error, typeof message.status === "number" && message.status < 0 ? message.status : -21));
     } else {
-      pending.resolve({
-        bytes: new Uint8Array(message.bytes),
-        pageCount: message.pageCount,
-        diagnostics: Array.isArray(message.diagnostics) ? message.diagnostics : [],
-      });
+      pending.resolve(message);
     }
   }
 }
@@ -159,11 +208,11 @@ class WorkerBackend implements Backend {
 export class Html2RealPdf {
   private disposed = false;
 
-  private constructor(private readonly backend: Backend) {}
+  private constructor(private readonly backend: Backend, private readonly preparation: SourcePreparation) {}
 
   /** @internal */
-  static create(backend: Backend): Html2RealPdf {
-    return new Html2RealPdf(backend);
+  static create(backend: Backend, preparation: SourcePreparation = browserPreparation): Html2RealPdf {
+    return new Html2RealPdf(backend, preparation);
   }
 
   /**
@@ -179,28 +228,9 @@ export class Html2RealPdf {
     if (options.signal?.aborted) throw abortReason(options.signal);
     const extras = preparePdfExtras(options);
     options.onProgress?.({ phase: "snapshot", completed: 0, total: 1 });
-    const snapshotOptions: SnapshotOptions = {
-      resourcePolicy: options.resourcePolicy ?? "error",
-      cssProfile: options.cssProfile ?? "document",
-      // Preserve the historical browser snapshot behavior unless callers
-      // explicitly request print media. The web-profile example in the public
-      // API opts into print rather than silently changing existing documents.
-      mediaType: options.mediaType ?? "screen",
-      unsupportedCss: options.unsupportedCss ?? (options.cssProfile === "strict" || options.strict ? "error" : "warn"),
-      // Raster fallback is deliberately opt-in. A caller must acknowledge the
-      // loss of native PDF primitives for the affected subtree explicitly.
-      fallback: options.fallback ?? "error",
-    };
-    if (options.baseUrl !== undefined) snapshotOptions.baseUrl = options.baseUrl;
-    if (options.resourceResolver !== undefined) snapshotOptions.resourceResolver = options.resourceResolver;
-    if (options.strict !== undefined) snapshotOptions.strict = options.strict;
+    const snapshotOptions = snapshotOptionsFor(options, options.cssProfile ?? "document");
     if (options.enableLinks !== undefined) snapshotOptions.enableLinks = options.enableLinks;
-    if (options.layoutContext !== undefined) snapshotOptions.layoutContext = options.layoutContext;
-    if (options.viewport !== undefined) snapshotOptions.viewport = options.viewport;
-    if (options.includeShadowDom !== undefined) snapshotOptions.includeShadowDom = options.includeShadowDom;
-    if (options.canvasToSvg !== undefined) snapshotOptions.canvasToSvg = options.canvasToSvg;
-    if (options.canvasFallback !== undefined) snapshotOptions.canvasFallback = options.canvasFallback;
-    const snapshot = await snapshotSource(source, snapshotOptions);
+    const snapshot = await this.preparation.prepare(source, snapshotOptions);
     if (options.signal?.aborted) throw abortReason(options.signal);
     options.onProgress?.({ phase: "snapshot", completed: 1, total: 1 });
 
@@ -222,9 +252,57 @@ export class Html2RealPdf {
       if (error instanceof WasmRenderError && error.status === WASM_TRAP_STATUS) this.dispose();
       throw error;
     }
+    this.preparation.check?.(rendered.diagnostics, snapshotOptions);
     options.onProgress?.({ phase: "wasm", completed: 1, total: 1 });
     options.onProgress?.({ phase: "complete", completed: 1, total: 1 });
     return PdfDocument.create(rendered.bytes, rendered.pageCount, [...snapshot.diagnostics, ...rendered.diagnostics]);
+  }
+
+  /**
+   * Snapshots browser state and renders one auto-height image.
+   *
+   * @remarks
+   * Accepts the same sources and snapshot/resource options as `render`. The
+   * image is `width` CSS pixels wide (multiplied by `scale`) and exactly as
+   * tall as the laid-out content. Option errors are thrown before any
+   * snapshot work begins.
+   *
+   * @throws {RangeError} when `quality`, `scale`, `width`, `format`, or `chromaSubsampling` is invalid.
+   * @throws {@link InvalidSourceError} when a ref is null or the source shape is invalid.
+   * @throws {@link UnsupportedCssError} when strict CSS or fallback policy rejects input.
+   * @throws {@link ResourceLoadError} when required resources cannot be materialized.
+   * @throws {@link WasmRenderError} when native limits reject input or WASM fails.
+   */
+  async renderImage(source: HtmlSource, options: ImageRenderOptions = {}): Promise<RenderedImage> {
+    if (this.disposed) throw new Error("Renderer has been disposed");
+    if (options.signal?.aborted) throw abortReason(options.signal);
+    const normalized = normalizeImageOptions(options, defaultImageWidth(source, options));
+    const cssProfile = options.cssProfile ?? "web";
+    options.onProgress?.({ phase: "snapshot", completed: 0, total: 1 });
+    const snapshotOptions = snapshotOptionsFor(options, cssProfile);
+    // Images have no annotations, and the raster backend reads PNG pixels.
+    snapshotOptions.enableLinks = false;
+    snapshotOptions.imageTarget = true;
+    const snapshot = await this.preparation.prepare(source, snapshotOptions);
+    if (options.signal?.aborted) throw abortReason(options.signal);
+    options.onProgress?.({ phase: "snapshot", completed: 1, total: 1 });
+
+    options.onProgress?.({ phase: "wasm", completed: 0, total: 1 });
+    let rendered: WasmImageResult;
+    try {
+      rendered = await this.backend.renderImage(snapshot.html, normalized.options, cssProfile, options.signal);
+    } catch (error) {
+      if (error instanceof WasmRenderError && error.status === WASM_TRAP_STATUS) this.dispose();
+      throw error;
+    }
+    this.preparation.check?.(rendered.diagnostics, snapshotOptions);
+    options.onProgress?.({ phase: "wasm", completed: 1, total: 1 });
+    options.onProgress?.({ phase: "complete", completed: 1, total: 1 });
+    return RenderedImage.create(rendered.bytes, rendered.width, rendered.height, [
+      ...normalized.diagnostics,
+      ...snapshot.diagnostics,
+      ...rendered.diagnostics,
+    ]);
   }
 
   /** Terminates the owned backend and rejects future renders. */
@@ -297,6 +375,73 @@ export async function renderPdf(source: HtmlSource, options: RenderOptions = {})
     }
     throw error;
   }
+}
+
+/**
+ * Renders one image with the lazily created package-default Worker renderer.
+ *
+ * @remarks
+ * Shares the default renderer, its caching, and its trap recovery with
+ * `renderPdf`. Dispose the returned image when its object URLs are no
+ * longer needed.
+ *
+ * @example
+ * ```ts
+ * const image = await renderImage(chartRef, { width: 800, scale: 2, quality: 0.8 });
+ * try { image.download("chart.jpg"); } finally { image.dispose(); }
+ * ```
+ */
+export async function renderImage(source: HtmlSource, options: ImageRenderOptions = {}): Promise<RenderedImage> {
+  defaultRenderer ??= createRenderer().catch((error: unknown) => {
+    defaultRenderer = undefined;
+    throw error;
+  });
+  const current = defaultRenderer;
+  try {
+    return await (await current).renderImage(source, options);
+  } catch (error) {
+    if (error instanceof WasmRenderError && error.status === WASM_TRAP_STATUS && defaultRenderer === current) {
+      defaultRenderer = undefined;
+    }
+    throw error;
+  }
+}
+
+/** Builds snapshot policy shared by PDF and image renders. */
+export function snapshotOptionsFor(options: RenderOptions | ImageRenderOptions, cssProfile: CssProfile): SnapshotOptions {
+  const snapshotOptions: SnapshotOptions = {
+    resourcePolicy: options.resourcePolicy ?? "error",
+    cssProfile,
+    // Preserve the historical browser snapshot behavior unless callers
+    // explicitly request print media. The web-profile example in the public
+    // API opts into print rather than silently changing existing documents.
+    mediaType: options.mediaType ?? "screen",
+    unsupportedCss: options.unsupportedCss ?? (cssProfile === "strict" || options.strict ? "error" : "warn"),
+    // Raster fallback is deliberately opt-in. A caller must acknowledge the
+    // loss of native PDF primitives for the affected subtree explicitly.
+    fallback: options.fallback ?? "error",
+  };
+  if (options.baseUrl !== undefined) snapshotOptions.baseUrl = options.baseUrl;
+  if (options.resourceResolver !== undefined) snapshotOptions.resourceResolver = options.resourceResolver;
+  if (options.strict !== undefined) snapshotOptions.strict = options.strict;
+  if (options.layoutContext !== undefined) snapshotOptions.layoutContext = options.layoutContext;
+  if (options.viewport !== undefined) snapshotOptions.viewport = options.viewport;
+  if (options.includeShadowDom !== undefined) snapshotOptions.includeShadowDom = options.includeShadowDom;
+  if (options.canvasToSvg !== undefined) snapshotOptions.canvasToSvg = options.canvasToSvg;
+  if (options.canvasFallback !== undefined) snapshotOptions.canvasFallback = options.canvasFallback;
+  return snapshotOptions;
+}
+
+/**
+ * Element and ref sources default to their rendered width so the image
+ * matches what is on screen; strings use the viewport or 800 CSS pixels.
+ */
+function defaultImageWidth(source: HtmlSource, options: ImageRenderOptions): number {
+  if (typeof source === "string") return Math.min(options.viewport?.width ?? DEFAULT_IMAGE_WIDTH, 4096);
+  const element = "current" in source ? source.current : source;
+  if (!element || typeof element.getBoundingClientRect !== "function") return DEFAULT_IMAGE_WIDTH;
+  const width = Math.ceil(element.getBoundingClientRect().width);
+  return width >= 1 ? Math.min(width, 4096) : DEFAULT_IMAGE_WIDTH;
 }
 
 function applyPageBreakRules(html: string, rules?: PageBreakRules): string {

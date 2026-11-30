@@ -90,7 +90,7 @@ test("font initialization traps also discard the instance without cleanup calls"
       let trapped = false;
       let callsAfterTrap = 0;
       const exports = {
-        html2realpdf_abi_version: () => 2, pdf_context_create: () => 1,
+        html2realpdf_abi_version: () => 3, pdf_context_create: () => 1,
         alloc: () => 16, free() {}, pdf_context_free() {}, pdf_context_register_font: () => 0,
         memory: new WebAssembly.Memory({ initial: 1 }),
       };

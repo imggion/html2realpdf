@@ -124,6 +124,34 @@
   Opaque gradients use PDF shadings; varying-alpha gradients remain native
   non-overlapping vector bands rather than rasterizing the subtree.
 
+## HTML strings without a browser
+
+- Browser snapshots stay the source of truth for Elements and refs; never
+  route them through the inline-SVG or resource-reference paths.
+- Inline SVG descendants never become boxes. Their HTML computed style only
+  feeds inheritance; box-level values are neutralized so profile checks see
+  only real HTML boxes. Unsupported SVG is reported, never rasterized in core.
+- `svg.zig` reads the first `style` occurrence and literal attribute values:
+  `Declarations` keeps one final value per property, and serialization quotes
+  instead of entity-escaping attributes.
+- Node never fetches. Resources are resolved from `resources.zig` byte
+  ranges and spliced back before render; policies (`fallback`,
+  `resourcePolicy`, `unsupportedCss`) are applied to core diagnostics after it.
+- Grid `fr` tracks follow "find the size of an fr" with min-content bases;
+  browser snapshots freeze tracks in px, so this matters for HTML strings.
+
+## Raster output
+
+- Keep raster and PDF backends independent consumers of the same display
+  list. Backend hints added to commands (for example `StrokeLine.border_side`)
+  must not change PDF bytes; `make test-baseline` must stay green.
+- Rasterize in bounded row bands; never allocate full-page coverage masks.
+  Only opacity layers are page-sized, pooled, and cleared by dirty rectangle.
+- Paint CSS borders inside the border box like browsers; centered strokes are
+  reserved for lines without a border-side hint.
+- Image options are validated, never clamped: `quality` 0–1 in JavaScript,
+  1–100 natively, with `0` raised to 1 only alongside a diagnostic.
+
 ## JavaScript package
 
 - Keep the root `README.md` and `bindings/js/README.md` byte-identical. Use the
@@ -179,7 +207,7 @@
 
 ## Validation
 
-- `zig fmt --check build.zig src/*.zig`
+- `zig fmt --check build.zig src/*.zig src/css/*.zig src/layout/*.zig src/paint/*.zig src/raster/*.zig src/encode/*.zig`
 - `make test-wpt`
 - `make test-robustness`
 - `make test`

@@ -6,6 +6,7 @@ import {
   formatBytes,
   measure,
 } from "../../benchmark/benchmark.js";
+import { ImageExportPanel } from "./ImageExport.jsx";
 
 const wasmUrl = new URL("../../../bindings/js/dist/libhtml2realpdf.wasm", import.meta.url);
 const pdfJsUrl = new URL("../../../bindings/js/dist/vendor/pdf.min.mjs", import.meta.url);
@@ -134,7 +135,7 @@ function RevenueChart() {
   return <canvas ref={canvasRef} className="report-chart" width="620" height="166" aria-label="Revenue chart" />;
 }
 
-const ReportDocument = forwardRef(function ReportDocument({ customer, period, note, approved }, ref) {
+const ReportDocument = forwardRef(function ReportDocument({ customer, period, note, approved, sectionRefs = {} }, ref) {
   return (
     <article ref={ref} className="report-document">
       <header className="report-header">
@@ -143,7 +144,7 @@ const ReportDocument = forwardRef(function ReportDocument({ customer, period, no
         <p className="report-subtitle">{customer} · {period} · generated from the mounted component DOM</p>
       </header>
 
-      <table className="kpi-table" aria-label="Key performance indicators">
+      <table ref={sectionRefs.kpis} className="kpi-table" aria-label="Key performance indicators">
         <tbody>
           <tr>
             <td><span className="kpi-label">Revenue</span><strong>€1.34M</strong><small className="positive">+18.2%</small></td>
@@ -154,13 +155,13 @@ const ReportDocument = forwardRef(function ReportDocument({ customer, period, no
         </tbody>
       </table>
 
-      <section className="report-section">
+      <section ref={sectionRefs.chart} className="report-section">
         <h2>Revenue trend</h2>
         <p>Monthly recognized revenue in thousands of euro. The live canvas is exported through the canvas-to-SVG adapter for native PDF output.</p>
         <RevenueChart />
       </section>
 
-      <section className="report-section">
+      <section ref={sectionRefs.table} className="report-section">
         <h2>Channel performance</h2>
         <table className="data-table">
           <thead><tr><th>Channel</th><th>Revenue</th><th>Orders</th><th>Conversion</th></tr></thead>
@@ -207,8 +208,15 @@ const PreviewStage = memo(forwardRef(function PreviewStage(_, ref) {
   return <div id="react-pdf-preview" ref={ref} className="preview-stage" aria-label="Generated PDF preview" />;
 }));
 
+function revenueCanvasToSvg({ canvas }) {
+  return canvas.getAttribute("aria-label") === "Revenue chart" ? revenueChartSvg() : null;
+}
+
 export function App() {
   const reportRef = useRef(null);
+  const kpiSectionRef = useRef(null);
+  const chartSectionRef = useRef(null);
+  const tableSectionRef = useRef(null);
   const previewRef = useRef(null);
   const previewThemeToggleRef = useRef(null);
   const previewThemeRef = useRef("light");
@@ -697,6 +705,18 @@ export function App() {
         ) : null}
       </section>
 
+      <ImageExportPanel
+        disabled={busy}
+        canvasToSvg={revenueCanvasToSvg}
+        getRenderer={async () => (rendererRef.current ??= await createRenderer({ wasmUrl }))}
+        targets={{
+          report: { label: documentMode === "stress" ? "Whole page · mounted 30-page stress report" : "Whole page · live React report (A4 page content)", ref: reportRef },
+          "report-kpis": { label: "Report section · KPI table", ref: kpiSectionRef },
+          "report-chart": { label: "Report section · revenue chart (live canvas)", ref: chartSectionRef },
+          "report-table": { label: "Report section · channel table", ref: tableSectionRef },
+        }}
+      />
+
       <section className="comparison">
         <div>
           <h2>{documentMode === "stress" ? "Mounted 30-page React DOM" : "Mounted React DOM"}</h2>
@@ -705,7 +725,7 @@ export function App() {
               ? stressReportFixture
                 ? <StressReportDocument ref={reportRef} markup={stressReportFixture.markup} />
                 : <p>Loading the stress report fixture...</p>
-              : <ReportDocument ref={reportRef} customer={customer} period={period} note={note} approved={approved} />}
+              : <ReportDocument ref={reportRef} customer={customer} period={period} note={note} approved={approved} sectionRefs={{ kpis: kpiSectionRef, chart: chartSectionRef, table: tableSectionRef }} />}
           </div>
         </div>
         <div>

@@ -33,6 +33,22 @@
 - Rounded box intent starts as `border-radius` in `src/css.zig`, survives in
   layout fragments, becomes a rounded display-list command, and only then is
   serialized as a Bézier path by `src/pdf.zig`.
+- Raster output belongs in `src/raster.zig` (command dispatch, clips, layers,
+  paints) and `src/raster/` (path flattening and stroking, coverage
+  accumulation, glyph outlines, SVG painting). Image encoders belong under
+  `src/encode/`. Browser-side JPEG-to-PNG conversion for raster targets and
+  the snapshot root margin reset belong in `snapshot.ts` (`imageTarget`);
+  public image option validation and `RenderedImage` belong in
+  `bindings/js/src/image.ts`.
+- Inline `<svg>` in HTML strings (no browser snapshot) belongs in
+  `src/inline_svg.zig`: the cascade records each SVG element's cascaded SVG
+  properties in `Style.svg_declarations`, `box.zig` turns the outer `<svg>`
+  into a replaced box with serialized markup (`Box.replaced_source`), and
+  `render.zig` validates it and reports `INLINE_SVG_*`/`RESOURCE_OMITTED`.
+  External-reference discovery for non-browser hosts belongs in
+  `src/resources.zig`; Node resolver orchestration and policy mapping belong
+  in `bindings/js/src/node-source.ts`, and the Node entry (WASM file loading,
+  default renderer) in `bindings/js/src/node.ts`.
 - JPEG/PNG decoding and reusable zlib helpers belong in `src/image.zig`.
   Independently validated SVG shape/path, text/tspan, gradient, clip-path, and
   arc lowering belong in `src/svg.zig`; PDF Form XObject serialization remains
@@ -79,7 +95,7 @@ components. Do not introduce such concepts for renderer-library work.
 - PDF/A policy, Unicode checks, XMP and ICC ownership belong in `src/pdfa.zig`.
   PDF object serialization and associated files remain in `src/pdf.zig`.
   `bindings/js/src/attachments.ts` validates and copies render-local attachment
-  views; `wasm.ts` sends binary pointers/lengths through ABI v2. Do not base64
+  views; `wasm.ts` sends binary pointers/lengths through ABI v3. Do not base64
   encode attachment bytes or retain them on the renderer context.
 - `tests/pdfa/` owns pinned veraPDF setup, fail-closed reports, text/font/visual
   verification, exact attachment retrieval and timing/memory comparisons.

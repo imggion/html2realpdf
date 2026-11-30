@@ -67,7 +67,7 @@ test("WASM ABI 2 rejects overflowing attachment ranges and survives subsequent r
 test("stale ABI is rejected before a render can silently ignore PDF/A", async () => {
   const original = WebAssembly.instantiateStreaming;
   WebAssembly.instantiateStreaming = async () => ({ instance: { exports: { html2realpdf_abi_version: () => 1 } } });
-  try { await assert.rejects(WasmBridge.create("data:application/wasm;base64,AA=="), /expected 2/); }
+  try { await assert.rejects(WasmBridge.create("data:application/wasm;base64,AA=="), /expected 3/); }
   finally { WebAssembly.instantiateStreaming = original; }
 });
 

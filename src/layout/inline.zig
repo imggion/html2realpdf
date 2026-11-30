@@ -83,10 +83,10 @@ pub fn Cursor(comptime State: type) type {
             var effective_source = source;
             effective_source.style.vertical_align = effective_vertical_align;
             const link_url = self.state.linkForBox(box_id) orelse inherited_link;
-            if (source.style.page_break_before.isForced()) self.forcePageBreak(source.style.page_break_before);
+            if (source.style.page_break_before.isForced()) try self.forcePageBreak(source.style.page_break_before);
             switch (source.kind) {
                 .text => if (source.text) |text| try self.layoutText(box_id, text, source.language, effective_source.style, link_url),
-                .lineBreak => self.newLine(),
+                .lineBreak => try self.newLine(),
                 .replaced => try self.layoutAtomic(box_id, effective_source, link_url),
                 .inlineBlock => try self.layoutInlineBlock(box_id, effective_source),
                 .inlineBox, .anonymousInline => {
@@ -99,19 +99,19 @@ pub fn Cursor(comptime State: type) type {
                 else => {},
             }
             if (self.state.web_sizing and (source.style.position == .relative or source.style.position == .sticky) and source.kind != .inlineBlock) {
-                self.state.shiftRelativeFragments(box_id, fragment_start, self.width, self.state.page_height orelse 0);
+                try self.state.shiftRelativeFragments(box_id, fragment_start, self.width, self.state.page_height orelse 0);
             }
-            if (source.style.page_break_after.isForced()) self.forcePageBreak(source.style.page_break_after);
+            if (source.style.page_break_after.isForced()) try self.forcePageBreak(source.style.page_break_after);
         }
 
         /// Finish the current inline line and place the next fragment at the top of
         /// the following page. Selector-driven page break rules must work for
         /// replaced and inline elements as well as block boxes.
-        fn forcePageBreak(self: *Self, value: box.PageBreak) void {
+        fn forcePageBreak(self: *Self, value: box.PageBreak) !void {
             if (self.state.page_height == null) return;
             const had_content = self.has_content;
             if (had_content) {
-                self.alignCurrentLine(false);
+                try self.alignCurrentLine(false);
                 self.line_y += if (self.line_height > 0) self.line_height else 18;
             }
             self.state.applyForcedBreak(&self.line_y, value);
@@ -126,7 +126,7 @@ pub fn Cursor(comptime State: type) type {
         }
 
         fn layoutText(self: *Self, box_id: box.BoxId, text: []const u8, language: []const u8, style: box.Style, link_url: ?[]const u8) !void {
-            self.ensureLineFits(@max(style.line_height, style.font_size * 1.2));
+            try self.ensureLineFits(@max(style.line_height, style.font_size * 1.2));
             const transformed = try self.transformText(text, language, style.text_transform);
             switch (style.white_space) {
                 .normal => try self.layoutCollapsedText(box_id, transformed, style, link_url, true),
@@ -182,7 +182,7 @@ pub fn Cursor(comptime State: type) type {
                 }
 
                 if (allow_wrap and self.has_content and self.x + space_width + word_width > self.start_x + self.width) {
-                    self.newLine();
+                    try self.newLine();
                     leading_space = false;
                     space_width = 0;
                 }
@@ -275,7 +275,7 @@ pub fn Cursor(comptime State: type) type {
                         try self.layoutBreakableWord(box_id, body, leading_space, style, link_url);
                     } else {
                         if (allow_wrap and self.has_content and self.x + space_width + body_width > self.start_x + self.width) {
-                            self.newLine();
+                            try self.newLine();
                             leading_space = false;
                             space_width = 0;
                         }
@@ -286,7 +286,7 @@ pub fn Cursor(comptime State: type) type {
 
                 if (trailing_space) leading_space = true;
                 if (boundary == .mandatory) {
-                    self.newLine();
+                    try self.newLine();
                     leading_space = false;
                 }
                 chunk_start = chunk_end;
@@ -303,7 +303,7 @@ pub fn Cursor(comptime State: type) type {
                 }
                 try self.layoutCollapsedText(box_id, text[start..index], style, link_url, true);
                 self.pending_space = false;
-                self.newLine();
+                try self.newLine();
                 if (text[index] == '\r' and index + 1 < text.len and text[index + 1] == '\n') index += 1;
                 index += 1;
                 start = index;
@@ -329,7 +329,7 @@ pub fn Cursor(comptime State: type) type {
                 const byte = text[index];
                 if (byte == '\n' or byte == '\r') {
                     if (chunk_start < index) try self.appendTextFragment(box_id, text[chunk_start..index], chunk_width, false, style, link_url);
-                    self.newLine();
+                    try self.newLine();
                     if (byte == '\r' and index + 1 < text.len and text[index + 1] == '\n') index += 1;
                     index += 1;
                     chunk_start = index;
@@ -341,7 +341,7 @@ pub fn Cursor(comptime State: type) type {
                     if (chunk_start < index) try self.appendTextFragment(box_id, text[chunk_start..index], chunk_width, false, style, link_url);
                     const tab_text = "    ";
                     const tab_width = self.measureStyledText(tab_text, style);
-                    if (allow_wrap and self.has_content and self.x + tab_width > self.start_x + self.width) self.newLine();
+                    if (allow_wrap and self.has_content and self.x + tab_width > self.start_x + self.width) try self.newLine();
                     try self.appendTextFragment(box_id, tab_text, tab_width, false, style, link_url);
                     index += 1;
                     chunk_start = index;
@@ -358,7 +358,7 @@ pub fn Cursor(comptime State: type) type {
                 const grapheme_width = self.measureStyledText(text[index..end], style);
                 if (allow_wrap and self.has_content and self.x + chunk_width + grapheme_width > self.start_x + self.width) {
                     if (chunk_start < index) try self.appendTextFragment(box_id, text[chunk_start..index], chunk_width, false, style, link_url);
-                    self.newLine();
+                    try self.newLine();
                     chunk_start = index;
                     chunk_width = 0;
                 }
@@ -381,7 +381,7 @@ pub fn Cursor(comptime State: type) type {
             var leading_space = has_leading_space;
             var leading_width = if (leading_space) self.spaceWidth(style) else 0;
             if (self.has_content and self.x + leading_width >= self.start_x + self.width) {
-                self.newLine();
+                try self.newLine();
                 leading_space = false;
                 leading_width = 0;
             }
@@ -398,13 +398,13 @@ pub fn Cursor(comptime State: type) type {
                 }
                 const grapheme_width = self.measureStyledText(word[index..end], style);
                 if (chunk_start == index and self.has_content and self.x + leading_width + grapheme_width > self.start_x + self.width) {
-                    self.newLine();
+                    try self.newLine();
                     leading_space = false;
                     leading_width = 0;
                 }
                 if (chunk_start < index and self.x + leading_width + chunk_width + grapheme_width > self.start_x + self.width) {
                     try self.appendTextFragment(box_id, word[chunk_start..index], leading_width + chunk_width, leading_space, style, link_url);
-                    self.newLine();
+                    try self.newLine();
                     leading_space = false;
                     leading_width = 0;
                     chunk_start = index;
@@ -714,9 +714,9 @@ pub fn Cursor(comptime State: type) type {
             const outer_width = if (modern) source.margin.left + border_width + source.margin.right else border_width;
             const outer_height = if (modern) source.margin.top + border_height + source.margin.bottom else border_height;
 
-            self.ensureLineFits(outer_height);
+            try self.ensureLineFits(outer_height);
             self.consumePendingSpaceBeforeAtomic(outer_width);
-            if (self.has_content and self.x + outer_width > self.start_x + self.width) self.newLine();
+            if (self.has_content and self.x + outer_width > self.start_x + self.width) try self.newLine();
             self.line_height = @max(self.line_height, outer_height);
             const border_x = self.x + if (modern) source.margin.left else 0;
             const border_y = self.line_y + if (modern) source.margin.top else 0;
@@ -747,7 +747,7 @@ pub fn Cursor(comptime State: type) type {
                 .border_radii = if (modern) source.style.border_radii else .{},
                 .vertical_align = source.style.vertical_align,
                 .link_url = link_url,
-                .image_source = self.state.attributeForBox(box_id, "src"),
+                .image_source = self.state.imageSourceForBox(box_id),
                 .image_content_rect = .{
                     .x = border_x + if (modern) source.border.left + source.padding.left else 0,
                     .y = border_y + if (modern) source.border.top + source.padding.top else 0,
@@ -785,7 +785,7 @@ pub fn Cursor(comptime State: type) type {
             }
             const expected_outer_width = requested_content + horizontal_edges;
             self.consumePendingSpaceBeforeAtomic(expected_outer_width);
-            if (self.has_content and self.x + expected_outer_width > self.start_x + self.width) self.newLine();
+            if (self.has_content and self.x + expected_outer_width > self.start_x + self.width) try self.newLine();
 
             const fragment_start = self.state.fragments.items.len;
             var nested_cursor_y = self.line_y;
@@ -832,9 +832,9 @@ pub fn Cursor(comptime State: type) type {
             self.has_content = true;
         }
 
-        fn newLine(self: *Self) void {
-            self.ensureLineFits(if (self.line_height > 0) self.line_height else 18);
-            self.alignCurrentLine(false);
+        fn newLine(self: *Self) !void {
+            try self.ensureLineFits(if (self.line_height > 0) self.line_height else 18);
+            try self.alignCurrentLine(false);
             self.line_y += if (self.line_height > 0) self.line_height else 18;
             self.line_indent = 0;
             self.line_height = 0;
@@ -846,12 +846,12 @@ pub fn Cursor(comptime State: type) type {
             self.syncFragmentainerInlineSize();
         }
 
-        fn ensureLineFits(self: *Self, block_size: f32) void {
+        fn ensureLineFits(self: *Self, block_size: f32) !void {
             if (!self.fragmentation_enabled) return;
             const shift = self.state.atomicFragmentainerShift(self.line_y, block_size);
             if (shift <= 0) return;
             for (self.state.fragments.items[self.line_start_fragment..]) |*fragment| {
-                if (self.belongsToCurrentLine(fragment.*)) shiftFragment(fragment, shift);
+                if (self.belongsToCurrentLine(fragment.*)) try shiftFragment(self.state.side_allocator, fragment, shift);
             }
             self.line_y += shift;
             self.syncFragmentainerInlineSize();
@@ -869,10 +869,10 @@ pub fn Cursor(comptime State: type) type {
             self.x = self.start_x + used;
         }
 
-        fn alignCurrentLine(self: *Self, is_last_line: bool) void {
+        fn alignCurrentLine(self: *Self, is_last_line: bool) !void {
             if (!self.has_content) return;
-            self.reorderCurrentLineBidi();
-            self.alignVerticalLine();
+            try self.reorderCurrentLineBidi();
+            try self.alignVerticalLine();
             const text_align = self.resolvedTextAlign();
             if (text_align == .left) return;
             const used = self.x - self.start_x;
@@ -889,14 +889,14 @@ pub fn Cursor(comptime State: type) type {
                 for (self.state.fragments.items[self.line_start_fragment..]) |*fragment| {
                     if (fragment.line_id != self.line_id and fragment.inline_container_line_id != self.line_id) continue;
                     if (fragment.leading_space) shift += extra;
-                    shiftFragmentX(fragment, shift);
+                    try shiftFragmentX(self.state.side_allocator, fragment, shift);
                     if (fragment.collapsible_space) shift += extra;
                 }
                 return;
             }
             const shift = if (text_align == .center) remaining / 2 else remaining;
             for (self.state.fragments.items[self.line_start_fragment..]) |*fragment| {
-                if (fragment.line_id == self.line_id or fragment.inline_container_line_id == self.line_id) shiftFragmentX(fragment, shift);
+                if (fragment.line_id == self.line_id or fragment.inline_container_line_id == self.line_id) try shiftFragmentX(self.state.side_allocator, fragment, shift);
             }
         }
 
@@ -911,7 +911,7 @@ pub fn Cursor(comptime State: type) type {
         /// Apply UAX #9 rule L2 to the flat fragments of a simple inline line.
         /// Inline-block subtrees remain atomic and are left for the positioned
         /// inline-container pass rather than reordering their internal paint.
-        fn reorderCurrentLineBidi(self: *Self) void {
+        fn reorderCurrentLineBidi(self: *Self) !void {
             if (self.state.shaping_mode != .harfbuzz) return;
             var line = self.state.fragments.items[self.line_start_fragment..];
             if (line.len < 2) return;
@@ -962,12 +962,12 @@ pub fn Cursor(comptime State: type) type {
 
             var visual_x = left;
             for (line) |*fragment| {
-                shiftFragmentX(fragment, visual_x - fragment.rect.x);
+                try shiftFragmentX(self.state.side_allocator, fragment, visual_x - fragment.rect.x);
                 visual_x += fragment.rect.width;
             }
         }
 
-        fn alignVerticalLine(self: *Self) void {
+        fn alignVerticalLine(self: *Self) !void {
             var max_baseline: f32 = 0;
             for (self.state.fragments.items[self.line_start_fragment..]) |fragment| {
                 if (!self.isAlignmentParticipant(fragment)) continue;
@@ -993,7 +993,7 @@ pub fn Cursor(comptime State: type) type {
                     .textBottom, .bottom => self.line_height - fragment.inline_margin_bottom - (fragment.rect.bottom() - self.line_y),
                     .offset => |offset| baseline_shift - (offset.resolve(self.line_height) orelse 0),
                 };
-                self.shiftAlignmentParticipant(index, shift);
+                try self.shiftAlignmentParticipant(index, shift);
             }
 
             var min_y = self.line_y;
@@ -1006,7 +1006,7 @@ pub fn Cursor(comptime State: type) type {
             if (min_y < self.line_y) {
                 const correction = self.line_y - min_y;
                 for (self.state.fragments.items[self.line_start_fragment..]) |*fragment| {
-                    if (self.belongsToCurrentLine(fragment.*)) shiftFragment(fragment, correction);
+                    if (self.belongsToCurrentLine(fragment.*)) try shiftFragment(self.state.side_allocator, fragment, correction);
                 }
                 max_bottom += correction;
             }
@@ -1037,15 +1037,15 @@ pub fn Cursor(comptime State: type) type {
             return fragment.kind == .text;
         }
 
-        fn shiftAlignmentParticipant(self: *Self, index: usize, shift: f32) void {
+        fn shiftAlignmentParticipant(self: *Self, index: usize, shift: f32) !void {
             if (shift == 0) return;
             const fragment = self.state.fragments.items[index];
             if (fragment.inline_atomic_container) |container| {
                 for (self.state.fragments.items[self.line_start_fragment..]) |*member| {
-                    if (member.inline_atomic_container == container) shiftFragment(member, shift);
+                    if (member.inline_atomic_container == container) try shiftFragment(self.state.side_allocator, member, shift);
                 }
             } else {
-                shiftFragment(&self.state.fragments.items[index], shift);
+                try shiftFragment(self.state.side_allocator, &self.state.fragments.items[index], shift);
             }
         }
 
@@ -1053,9 +1053,9 @@ pub fn Cursor(comptime State: type) type {
             return fragment.line_id == self.line_id or fragment.inline_container_line_id == self.line_id;
         }
 
-        pub fn finish(self: *Self) f32 {
-            self.ensureLineFits(if (self.line_height > 0) self.line_height else 18);
-            self.alignCurrentLine(true);
+        pub fn finish(self: *Self) !f32 {
+            try self.ensureLineFits(if (self.line_height > 0) self.line_height else 18);
+            try self.alignCurrentLine(true);
             if (!self.has_content and self.line_y == self.start_y) return 0;
             return (self.line_y + @max(self.line_height, 18)) - self.start_y;
         }
@@ -1066,18 +1066,18 @@ fn isHtmlWhitespace(value: u8) bool {
     return value == ' ' or value == '\t' or value == '\n' or value == '\r' or value == 0x0C;
 }
 
-fn shiftFragment(fragment: *types.Fragment, shift: f32) void {
+fn shiftFragment(allocator: std.mem.Allocator, fragment: *types.Fragment, shift: f32) !void {
     fragment.rect.y += shift;
     if (fragment.image_content_rect) |*image_rect| image_rect.y += shift;
     if (fragment.clip_rect) |*clip_rect| clip_rect.y += shift;
-    fragment.clip_paths.shift(0, shift);
+    fragment.clip_paths = try fragment.clip_paths.shifted(allocator, 0, shift);
 }
 
-fn shiftFragmentX(fragment: *types.Fragment, shift: f32) void {
+fn shiftFragmentX(allocator: std.mem.Allocator, fragment: *types.Fragment, shift: f32) !void {
     fragment.rect.x += shift;
     if (fragment.image_content_rect) |*image_rect| image_rect.x += shift;
     if (fragment.clip_rect) |*clip_rect| clip_rect.x += shift;
-    fragment.clip_paths.shift(shift, 0);
+    fragment.clip_paths = try fragment.clip_paths.shifted(allocator, shift, 0);
 }
 
 fn shouldBreakAtOpportunity(word_break: box.WordBreak, text: []const u8, boundary: usize, opportunity: line_break.Opportunity) bool {

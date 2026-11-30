@@ -122,6 +122,7 @@ pub const Tag = enum {
     em,
     a,
     img,
+    svg,
     br,
     ul,
     ol,
@@ -302,7 +303,7 @@ fn isRawTextParent(document: *const Document, node_id: NodeId) bool {
 
 /// Decodes the character references commonly used in report templates plus
 /// decimal and hexadecimal numeric references. Unknown names remain literal.
-fn decodeCharacterReferences(allocator: std.mem.Allocator, value: []const u8) !?[]u8 {
+pub fn decodeCharacterReferences(allocator: std.mem.Allocator, value: []const u8) !?[]u8 {
     if (std.mem.indexOfScalar(u8, value, '&') == null) return null;
 
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -396,6 +397,7 @@ pub fn tagFromName(name: []const u8) Tag {
     if (eqlTag(name, "em")) return .em;
     if (eqlTag(name, "a")) return .a;
     if (eqlTag(name, "img")) return .img;
+    if (eqlTag(name, "svg")) return .svg;
     if (eqlTag(name, "br")) return .br;
     if (eqlTag(name, "ul")) return .ul;
     if (eqlTag(name, "ol")) return .ol;

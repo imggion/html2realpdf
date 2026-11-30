@@ -126,6 +126,38 @@ button.primary { border-color: var(--app-accent); background: var(--app-accent);
 .report-footer span { display: inline-block; width: 62%; }
 .report-footer a { color: #1d4ed8; }
 
+/* Image export panel and standalone component gallery. */
+.image-panel { margin-bottom: 28px; border: 1px solid var(--app-line); border-radius: 16px; background: var(--app-surface); padding: 20px; box-shadow: 0 14px 36px rgba(3, 10, 24, 0.12); }
+.image-panel h2 { margin: 5px 0 0; font-size: 20px; }
+.image-panel code { font-size: 12px; }
+.image-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; align-items: end; }
+.image-controls label { display: grid; gap: 6px; color: var(--app-ink); font-size: 13px; font-weight: 700; }
+.image-controls select, .image-controls input[type="number"] { width: 100%; min-height: 44px; border: 1px solid var(--app-line-strong); border-radius: 7px; background: var(--app-control); color: var(--app-ink); padding: 10px 12px; }
+.image-controls input[type="color"] { width: 100%; min-height: 44px; border: 1px solid var(--app-line-strong); border-radius: 7px; background: var(--app-control); padding: 4px; }
+.quality-control span { display: flex; justify-content: space-between; }
+.quality-control output { color: var(--app-accent); font-variant-numeric: tabular-nums; }
+.quality-control input { width: 100%; min-height: 44px; accent-color: var(--app-accent); }
+.image-result { margin: 18px 0 0; overflow: auto; border: 1px solid var(--app-line); border-radius: 14px; background: var(--app-stage); padding: 16px; }
+.image-result figcaption { margin-bottom: 10px; color: var(--app-muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.image-result img { display: block; max-width: 100%; height: auto; box-shadow: 0 10px 28px rgba(3, 10, 24, 0.18); }
+.image-diagnostics { margin: 10px 0 0; padding-left: 18px; color: var(--app-muted); font-size: 12px; }
+.component-gallery { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 20px; border-top: 1px solid var(--app-line); padding-top: 20px; }
+
+/* Gallery components are rendered by html2realpdf; keep them self-contained. */
+.gallery-card { width: 300px; border: 1px solid #e2e8f0; border-radius: 16px; background: #ffffff; color: #0f172a; padding: 18px; font-family: Arial, sans-serif; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12); }
+.gallery-eyebrow { margin: 0 0 6px; color: #64748b; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase; }
+.gallery-note { margin: 8px 0 0; color: #94a3b8; font-size: 11px; }
+.kpi-spark-card { background: linear-gradient(160deg, #ffffff 0%, #eff6ff 100%); }
+.kpi-spark-value { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.kpi-spark-value strong { font-size: 30px; line-height: 1; }
+.kpi-delta { border-radius: 999px; background: #dcfce7; color: #166534; padding: 3px 8px; font-size: 12px; font-weight: 700; }
+.donut-layout { display: flex; align-items: center; gap: 14px; }
+.donut-legend { margin: 0; padding: 0; list-style: none; font-size: 12px; }
+.donut-legend li { display: flex; align-items: center; gap: 6px; margin: 5px 0; }
+.donut-legend strong { margin-left: auto; padding-left: 8px; }
+.legend-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
+.bar-card svg { display: block; }
+
 @media (hover: hover) and (pointer: fine) {
   button:not(:disabled):hover { background: var(--app-control-hover); }
   button.primary:not(:disabled):hover { background: var(--app-accent-hover); }

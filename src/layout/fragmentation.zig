@@ -120,6 +120,8 @@ pub const Context = struct {
             const next = start + self.extentForPage(page_index);
             if (target < next - epsilon) return page_index;
             if (@abs(target - next) <= epsilon) return page_index + 1;
+            // See `pagination.PageSequence.pageIndex`.
+            if (next <= start) return page_index;
             start = next;
         }
     }

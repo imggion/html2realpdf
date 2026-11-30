@@ -47,7 +47,29 @@ pub const PageSpec = struct {
     pub fn contentHeightCssPx(self: PageSpec) f32 {
         return @max((self.height_points - self.margins_points.top - self.margins_points.bottom) / css_px_to_pdf_points, 1);
     }
+
+    /// Returns this page box with its block extent sized to `content_height`
+    /// CSS pixels. Auto-height pages are laid out without a fragmentainer, so
+    /// forced breaks and page-sized fragmentation never split their content.
+    pub fn fitContent(self: PageSpec, content_height: f32) PageSpec {
+        const height = if (std.math.isFinite(content_height)) std.math.clamp(content_height, 1, max_auto_page_height_css_px) else 1;
+        var result = self;
+        result.height_points = self.margins_points.top + self.margins_points.bottom + height * css_px_to_pdf_points;
+        return result;
+    }
 };
+
+/// Largest auto-height content extent in CSS pixels. It keeps f32 page
+/// coordinates precise to well below a device pixel.
+pub const max_auto_page_height_css_px: f32 = 1 << 20;
+
+test "auto-height page boxes follow content and keep margins" {
+    const base = PageSpec{ .width_points = 600, .height_points = 1, .margins_points = .{ .top = 3, .bottom = 6 } };
+    const fitted = base.fitContent(400);
+    try std.testing.expectApproxEqAbs(@as(f32, 309), fitted.height_points, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 400), fitted.contentHeightCssPx(), 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), base.fitContent(-5).contentHeightCssPx(), 0.001);
+}
 
 pub const PageSelector = struct {
     name: []const u8 = "",

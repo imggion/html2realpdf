@@ -1,14 +1,22 @@
 {
   "name": "@imggion/html2realpdf",
   "version": "0.3.2",
-  "description": "Browser-first HTML to real, selectable PDF rendering powered by Zig and WebAssembly",
+  "description": "HTML to real, selectable PDF and JPEG rendering in the browser and Node, powered by Zig and WebAssembly",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "node": {
+        "types": "./dist/node.d.ts",
+        "import": "./dist/node.js"
+      },
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
     }
   },
   "files": [
@@ -51,6 +59,7 @@
     "node": ">=20.16.0"
   },
   "devDependencies": {
+    "jpeg-js": "0.4.4",
     "pdfjs-dist": "5.4.624",
     "typescript": "^7.0.2"
   }

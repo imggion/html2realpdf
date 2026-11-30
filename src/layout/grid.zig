@@ -14,7 +14,12 @@ const intrinsic = @import("intrinsic.zig");
 
 pub const supported = true;
 
+/// Bound for explicit templates, `repeat()` counts, line numbers, and spans.
 const max_tracks = 64;
+/// Bound for the implicit grid: auto-placed items add rows (or columns)
+/// beyond the explicit template, so long lists need far more than
+/// `max_tracks`. Items past this bound share the last track.
+const max_implicit_tracks = 10_000;
 const max_line_names = 8;
 
 const Breadth = union(enum) {
@@ -82,8 +87,55 @@ const Item = struct {
 };
 
 const AxisPositions = struct {
-    starts: [max_tracks]f32 = @splat(0),
+    /// One start offset per track.
+    starts: []f32,
     extent: f32 = 0,
+
+    fn init(allocator: std.mem.Allocator, count: usize) !AxisPositions {
+        const starts = try allocator.alloc(f32, count);
+        @memset(starts, 0);
+        return .{ .starts = starts };
+    }
+
+    fn deinit(self: AxisPositions, allocator: std.mem.Allocator) void {
+        allocator.free(self.starts);
+    }
+
+    fn startOf(self: AxisPositions, index: usize) f32 {
+        if (self.starts.len == 0) return 0;
+        return self.starts[@min(index, self.starts.len - 1)];
+    }
+};
+
+/// Grid cells taken by placed items, keyed by row and column. Sparse so the
+/// implicit grid can grow without a rows-by-columns allocation.
+const Occupancy = struct {
+    cells: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    fn key(row: usize, column: usize) u64 {
+        return (@as(u64, @intCast(row)) << 32) | @as(u64, @intCast(column));
+    }
+
+    fn deinit(self: *Occupancy, allocator: std.mem.Allocator) void {
+        self.cells.deinit(allocator);
+    }
+
+    fn canPlace(self: *const Occupancy, row: usize, column: usize, row_span: usize, column_span: usize) bool {
+        if (row + row_span > max_implicit_tracks or column + column_span > max_implicit_tracks) return false;
+        for (row..row + row_span) |candidate_row| {
+            for (column..column + column_span) |candidate_column| {
+                if (self.cells.contains(key(candidate_row, candidate_column))) return false;
+            }
+        }
+        return true;
+    }
+
+    fn markOccupied(self: *Occupancy, allocator: std.mem.Allocator, row: usize, column: usize, row_span: usize, column_span: usize) !void {
+        if (row + row_span > max_implicit_tracks or column + column_span > max_implicit_tracks) return;
+        for (row..row + row_span) |candidate_row| {
+            for (column..column + column_span) |candidate_column| try self.cells.put(allocator, key(candidate_row, candidate_column), {});
+        }
+    }
 };
 
 pub fn layout(
@@ -135,16 +187,19 @@ pub fn layout(
     if (items.items.len == 0) return specified_content_height orelse 0;
     std.mem.sort(Item, items.items, state.tree, itemLessThan);
 
-    var occupancy: [max_tracks * max_tracks]bool = @splat(false);
+    var occupancy: Occupancy = .{};
+    defer occupancy.deinit(state.allocator);
     try placeItems(state.allocator, items.items, &columns, &rows, &auto_columns, &auto_rows, style.grid_auto_flow, &occupancy);
     collapseUnusedAutoFit(columns.tracks.items, rows.tracks.items, items.items);
 
     try sizeColumns(state, items.items, columns.tracks.items, content.width, column_gap, style.justify_content);
     try sizeRows(state, items.items, columns.tracks.items, rows.tracks.items, content.width, specified_content_height, column_gap, row_gap, style.align_content);
 
-    const column_positions = positionTracks(columns.tracks.items, content.width, column_gap, style.justify_content, true);
-    var row_positions = positionRows(rows.tracks.items, specified_content_height, row_gap, style.align_content);
-    if (state.fragmentainer()) |context| fragmentRows(state, items.items, rows.tracks.items, &row_positions, content.y, context);
+    const column_positions = try positionTracks(state.allocator, columns.tracks.items, content.width, column_gap, style.justify_content, true);
+    defer column_positions.deinit(state.allocator);
+    var row_positions = try positionRows(state.allocator, rows.tracks.items, specified_content_height, row_gap, style.align_content);
+    defer row_positions.deinit(state.allocator);
+    if (state.fragmentainer()) |context| try fragmentRows(state, items.items, rows.tracks.items, &row_positions, content.y, context);
 
     for (items.items) |*item| {
         const column = item.column orelse 0;
@@ -152,8 +207,8 @@ pub fn layout(
         const area_width = spanExtent(columns.tracks.items, column, item.column_span, column_gap);
         const area_height = spanPositionExtent(rows.tracks.items, row_positions.starts, row, item.row_span, row_gap);
         try layoutItem(state, item, style, .{
-            .x = content.x + column_positions.starts[column],
-            .y = content.y + row_positions.starts[row],
+            .x = content.x + column_positions.startOf(column),
+            .y = content.y + row_positions.startOf(row),
             .width = area_width,
             .height = area_height,
         });
@@ -202,6 +257,7 @@ fn resolvePlacementAxis(start: box.GridLine, end: box.GridLine, template: *const
             else => 1,
         },
     };
+    span.* = @min(span.*, max_tracks);
     if (start_line) |line| {
         resolved_start.* = line;
         if (end_line) |finish| {
@@ -245,13 +301,13 @@ fn placeItems(
     auto_columns: *const Template,
     auto_rows: *const Template,
     flow: box.GridAutoFlow,
-    occupancy: *[max_tracks * max_tracks]bool,
+    occupancy: *Occupancy,
 ) !void {
     for (items) |*item| {
         if (item.column == null or item.row == null) continue;
         try ensureTracks(allocator, columns, item.column.? + item.column_span, auto_columns);
         try ensureTracks(allocator, rows, item.row.? + item.row_span, auto_rows);
-        markOccupied(occupancy, item.row.?, item.column.?, item.row_span, item.column_span);
+        try occupancy.markOccupied(allocator, item.row.?, item.column.?, item.row_span, item.column_span);
     }
 
     const column_flow = flow == .column or flow == .columnDense;
@@ -262,8 +318,11 @@ fn placeItems(
         if (item.column != null and item.row != null) continue;
         var row = if (dense) 0 else cursor_row;
         var column = if (dense) 0 else cursor_column;
+        // Ample for any free cell within the current grid plus one more
+        // row/column; only an item pinned to a full row or column runs out.
+        const attempt_limit = max_tracks * max_tracks + (rows.tracks.items.len + 1) * (columns.tracks.items.len + 1);
         var attempts: usize = 0;
-        while (attempts < max_tracks * max_tracks) : (attempts += 1) {
+        while (attempts < attempt_limit) : (attempts += 1) {
             if (item.row) |fixed_row| row = fixed_row;
             if (item.column) |fixed_column| column = fixed_column;
             if (!column_flow and item.column == null and column + item.column_span > columns.tracks.items.len) {
@@ -276,7 +335,7 @@ fn placeItems(
             }
             try ensureTracks(allocator, columns, column + item.column_span, auto_columns);
             try ensureTracks(allocator, rows, row + item.row_span, auto_rows);
-            if (canPlace(occupancy, row, column, item.row_span, item.column_span)) break;
+            if (occupancy.canPlace(row, column, item.row_span, item.column_span)) break;
 
             if (column_flow) {
                 row += 1;
@@ -294,29 +353,12 @@ fn placeItems(
         }
         item.row = row;
         item.column = column;
-        markOccupied(occupancy, row, column, item.row_span, item.column_span);
+        try occupancy.markOccupied(allocator, row, column, item.row_span, item.column_span);
         if (!dense) {
             cursor_row = row;
             cursor_column = column;
             if (column_flow) cursor_row += item.row_span else cursor_column += item.column_span;
         }
-    }
-}
-
-fn canPlace(occupancy: *const [max_tracks * max_tracks]bool, row: usize, column: usize, row_span: usize, column_span: usize) bool {
-    if (row + row_span > max_tracks or column + column_span > max_tracks) return false;
-    for (row..row + row_span) |candidate_row| {
-        for (column..column + column_span) |candidate_column| {
-            if (occupancy[candidate_row * max_tracks + candidate_column]) return false;
-        }
-    }
-    return true;
-}
-
-fn markOccupied(occupancy: *[max_tracks * max_tracks]bool, row: usize, column: usize, row_span: usize, column_span: usize) void {
-    if (row + row_span > max_tracks or column + column_span > max_tracks) return;
-    for (row..row + row_span) |candidate_row| {
-        for (column..column + column_span) |candidate_column| occupancy[candidate_row * max_tracks + candidate_column] = true;
     }
 }
 
@@ -346,7 +388,10 @@ fn sizeColumns(state: anytype, items: []const Item, tracks: []Track, available: 
     for (items) |item| {
         const sizes = try state.measureIntrinsicInline(item.box_id);
         const source = state.tree.boxes.items[item.box_id];
-        const contribution = sizes.max_content + source.margin.left + source.margin.right + source.border.left + source.border.right + source.padding.left + source.padding.right;
+        // Flexible tracks (`1fr` = `minmax(auto, 1fr)`) start from the
+        // minimum contribution; the fr share then grows them evenly.
+        const content = if (spansFlexibleTrack(tracks, item.column.?, item.column_span)) sizes.min_content else sizes.max_content;
+        const contribution = content + source.margin.left + source.margin.right + source.border.left + source.border.right + source.padding.left + source.padding.right;
         growForContribution(tracks, item.column.?, item.column_span, contribution, gap);
     }
     resolveFlexibleTracks(tracks, available, gap);
@@ -419,19 +464,46 @@ fn trackCanGrow(track: Track) bool {
     };
 }
 
-fn resolveFlexibleTracks(tracks: []Track, available: f32, gap: f32) void {
-    const total_gap = gap * @as(f32, @floatFromInt(tracks.len -| 1));
-    var used = total_gap;
-    var flex_sum: f32 = 0;
-    for (tracks) |track| {
-        used += track.base;
-        flex_sum += flexFactor(track);
+fn spansFlexibleTrack(tracks: []const Track, start: usize, span: usize) bool {
+    if (start >= tracks.len) return false;
+    for (tracks[start..@min(start + span, tracks.len)]) |track| {
+        if (flexFactor(track) > 0) return true;
     }
-    if (flex_sum <= 0 or available <= used) return;
-    const fraction = (available - used) / flex_sum;
+    return false;
+}
+
+/// CSS Grid "find the size of an fr": the space left after gaps and
+/// inflexible tracks is shared by flex factor. A flexible track whose base
+/// size exceeds its share keeps its base and is treated as inflexible, and
+/// the share is recomputed for the rest.
+fn resolveFlexibleTracks(tracks: []Track, available: f32, gap: f32) void {
+    // Each pass can only remove tracks (the fraction shrinks as tracks whose
+    // base exceeds their share leave the flexible set), so the previous
+    // fraction identifies the flexible set and at most one pass per track runs.
+    var fraction = std.math.inf(f32);
+    var flexible_count: usize = std.math.maxInt(usize);
+    while (true) {
+        var leftover = available - gap * @as(f32, @floatFromInt(tracks.len -| 1));
+        var flex_sum: f32 = 0;
+        var count: usize = 0;
+        for (tracks) |track| {
+            const factor = flexFactor(track);
+            if (factor > 0 and track.base <= fraction * factor) {
+                flex_sum += factor;
+                count += 1;
+            } else {
+                leftover -= track.base;
+            }
+        }
+        if (flex_sum <= 0 or leftover <= 0) return;
+        // Factors below 1 together claim only their fraction of the space.
+        fraction = leftover / @max(flex_sum, 1);
+        if (count == flexible_count) break;
+        flexible_count = count;
+    }
     for (tracks) |*track| {
         const factor = flexFactor(track.*);
-        if (factor > 0) track.base += fraction * factor;
+        if (factor > 0) track.base = @max(track.base, fraction * factor);
     }
 }
 
@@ -473,11 +545,11 @@ fn measureItemHeight(state: anytype, box_id: box.BoxId, area_width: f32) !f32 {
     return rect.height + source.margin.top + source.margin.bottom;
 }
 
-fn positionTracks(tracks: []const Track, available: f32, gap: f32, alignment: box.JustifyContent, inline_axis: bool) AxisPositions {
+fn positionTracks(allocator: std.mem.Allocator, tracks: []const Track, available: f32, gap: f32, alignment: box.JustifyContent, inline_axis: bool) !AxisPositions {
     _ = inline_axis;
     const natural = tracksExtent(tracks, gap);
     const distribution = distributionForJustify(alignment, @max(available - natural, 0), tracks.len);
-    var result = AxisPositions{};
+    var result = try AxisPositions.init(allocator, tracks.len);
     var cursor = distribution.start;
     for (tracks, 0..) |track, index| {
         result.starts[index] = cursor;
@@ -488,11 +560,11 @@ fn positionTracks(tracks: []const Track, available: f32, gap: f32, alignment: bo
     return result;
 }
 
-fn positionRows(tracks: []const Track, specified_height: ?f32, gap: f32, alignment: box.AlignContent) AxisPositions {
+fn positionRows(allocator: std.mem.Allocator, tracks: []const Track, specified_height: ?f32, gap: f32, alignment: box.AlignContent) !AxisPositions {
     const natural = tracksExtent(tracks, gap);
     const available = specified_height orelse natural;
     const distribution = distributionForAlign(alignment, @max(available - natural, 0), tracks.len);
-    var result = AxisPositions{};
+    var result = try AxisPositions.init(allocator, tracks.len);
     var cursor = distribution.start;
     for (tracks, 0..) |track, index| {
         result.starts[index] = cursor;
@@ -539,7 +611,39 @@ fn distributionForAlign(alignment: box.AlignContent, free: f32, count: usize) Di
     };
 }
 
-fn fragmentRows(state: anytype, items: []const Item, tracks: []const Track, positions: *AxisPositions, content_y: f32, context: fragmentation.Context) void {
+/// Break and page-name inputs for one grid row, folded over its items in
+/// item order. Built once so fragmenting a long grid stays linear.
+const RowBoundary = struct {
+    break_before: box.PageBreak = .auto,
+    break_after: box.PageBreak = .auto,
+    start_page_box: ?box.BoxId = null,
+    end_page_box: ?box.BoxId = null,
+};
+
+fn rowBoundaries(state: anytype, items: []const Item, row_count: usize) ![]RowBoundary {
+    const boundaries = try state.allocator.alloc(RowBoundary, row_count);
+    @memset(boundaries, .{});
+    for (items) |item| {
+        const style = state.tree.boxes.items[item.box_id].style;
+        const start_row = item.row orelse 0;
+        if (start_row < row_count) {
+            const boundary = &boundaries[start_row];
+            boundary.break_before = fragmentation.resolveBoundary(boundary.break_before, style.page_break_before);
+            if (boundary.start_page_box == null) boundary.start_page_box = item.box_id;
+        }
+        const end_row = start_row + item.row_span - 1;
+        if (end_row < row_count) {
+            const boundary = &boundaries[end_row];
+            boundary.break_after = fragmentation.resolveBoundary(boundary.break_after, style.page_break_after);
+            boundary.end_page_box = item.box_id;
+        }
+    }
+    return boundaries;
+}
+
+fn fragmentRows(state: anytype, items: []const Item, tracks: []const Track, positions: *AxisPositions, content_y: f32, context: fragmentation.Context) !void {
+    const boundaries = try rowBoundaries(state, items, tracks.len);
+    defer state.allocator.free(boundaries);
     var cumulative_shift: f32 = 0;
     var previous_break_after = box.PageBreak.auto;
     var previous_page_box: ?box.BoxId = null;
@@ -547,12 +651,12 @@ fn fragmentRows(state: anytype, items: []const Item, tracks: []const Track, posi
     for (tracks, 0..) |track, index| {
         positions.starts[index] += cumulative_shift;
         var absolute_y = content_y + positions.starts[index];
-        const break_before = gridRowBreakBefore(state, items, index);
+        const break_before = boundaries[index].break_before;
         var boundary_break = if (group_start != null)
             fragmentation.resolveBoundary(previous_break_after, break_before)
         else
             box.PageBreak.auto;
-        const current_page_box = gridRowStartPageBox(items, index);
+        const current_page_box = boundaries[index].start_page_box;
         if (previous_page_box) |previous_id| {
             if (current_page_box) |current_id| {
                 boundary_break = fragmentation.resolvePageNameBoundary(state.tree, previous_id, current_id, boundary_break);
@@ -594,48 +698,13 @@ fn fragmentRows(state: anytype, items: []const Item, tracks: []const Track, posi
             }
         }
         if (!retain_group) group_start = absolute_y;
-        previous_break_after = gridRowBreakAfter(state, items, index);
-        if (gridRowEndPageBox(items, index)) |end_id| previous_page_box = end_id;
+        previous_break_after = boundaries[index].break_after;
+        if (boundaries[index].end_page_box) |end_id| previous_page_box = end_id;
     }
     if (tracks.len > 0) positions.extent = positions.starts[tracks.len - 1] + tracks[tracks.len - 1].base;
     if (previous_break_after.isForced()) {
         positions.extent = @max(positions.extent, context.forcedBreakStart(content_y + positions.extent, previous_break_after) - content_y);
     }
-}
-
-fn gridRowBreakBefore(state: anytype, items: []const Item, row: usize) box.PageBreak {
-    var result = box.PageBreak.auto;
-    for (items) |item| {
-        if ((item.row orelse 0) != row) continue;
-        result = fragmentation.resolveBoundary(result, state.tree.boxes.items[item.box_id].style.page_break_before);
-    }
-    return result;
-}
-
-fn gridRowBreakAfter(state: anytype, items: []const Item, row: usize) box.PageBreak {
-    var result = box.PageBreak.auto;
-    for (items) |item| {
-        const item_row = item.row orelse 0;
-        if (item_row + item.row_span - 1 != row) continue;
-        result = fragmentation.resolveBoundary(result, state.tree.boxes.items[item.box_id].style.page_break_after);
-    }
-    return result;
-}
-
-fn gridRowStartPageBox(items: []const Item, row: usize) ?box.BoxId {
-    for (items) |item| {
-        if ((item.row orelse 0) == row) return item.box_id;
-    }
-    return null;
-}
-
-fn gridRowEndPageBox(items: []const Item, row: usize) ?box.BoxId {
-    var result: ?box.BoxId = null;
-    for (items) |item| {
-        const item_row = item.row orelse 0;
-        if (item_row + item.row_span - 1 == row) result = item.box_id;
-    }
-    return result;
 }
 
 fn shiftPositionedRows(positions: *AxisPositions, positioned_count: usize, content_y: f32, group_start: f32, shift: f32) void {
@@ -688,7 +757,7 @@ fn layoutItem(state: anytype, item: *Item, container_style: box.Style, area: geo
         alignmentOffset(block_alignment, free_y);
     const target_x = area.x + source.margin.left + offset_x;
     const target_y = area.y + source.margin.top + offset_y;
-    floats.shiftFragments(state.fragments.items[item.fragment_start..item.fragment_end], target_x - item.rect.x, target_y - item.rect.y);
+    try floats.shiftFragments(state.side_allocator, state.fragments.items[item.fragment_start..item.fragment_end], target_x - item.rect.x, target_y - item.rect.y);
     item.rect.x = target_x;
     item.rect.y = target_y;
 }
@@ -726,7 +795,7 @@ fn spanExtent(tracks: []const Track, start: usize, span: usize, gap: f32) f32 {
     return extent;
 }
 
-fn spanPositionExtent(tracks: []const Track, positions: [max_tracks]f32, start: usize, span: usize, gap: f32) f32 {
+fn spanPositionExtent(tracks: []const Track, positions: []const f32, start: usize, span: usize, gap: f32) f32 {
     _ = gap;
     if (start >= tracks.len) return 0;
     const end = @min(start + span, tracks.len);
@@ -742,7 +811,7 @@ fn resolveGap(value: box.Length, reference: f32) f32 {
 }
 
 fn ensureTracks(allocator: std.mem.Allocator, target: *Template, count: usize, automatic: *const Template) !void {
-    const bounded = @min(count, max_tracks);
+    const bounded = @min(count, max_implicit_tracks);
     while (target.tracks.items.len < bounded) {
         const index = target.tracks.items.len -| target.explicit_count;
         var track = automatic.tracks.items[index % automatic.tracks.items.len];
@@ -1002,4 +1071,34 @@ test "parse named grid areas into rectangular extents" {
     try std.testing.expectEqual(@as(usize, 3), areas.items.len);
     try std.testing.expectEqual(@as(usize, 2), areas.items[0].column_end);
     try std.testing.expectEqual(@as(usize, 1), areas.items[2].row_start);
+}
+
+test "fr tracks share leftover space evenly regardless of content size" {
+    const flexible = TrackSize{ .min = .auto, .max = .{ .flex = 1 } };
+    var even = [_]Track{
+        .{ .size = flexible, .base = 60 },
+        .{ .size = flexible, .base = 75 },
+        .{ .size = flexible, .base = 40 },
+        .{ .size = flexible, .base = 30 },
+    };
+    resolveFlexibleTracks(&even, 760, 12);
+    for (even) |track| try std.testing.expectApproxEqAbs(@as(f32, 181), track.base, 0.001);
+
+    // A track whose minimum exceeds its share keeps it; the rest re-share.
+    var wide = [_]Track{
+        .{ .size = flexible, .base = 400 },
+        .{ .size = flexible, .base = 10 },
+        .{ .size = .{ .min = .auto, .max = .{ .flex = 2 } }, .base = 10 },
+        .{ .size = .{ .min = .{ .fixed = 50 }, .max = .{ .fixed = 50 } }, .base = 50 },
+    };
+    resolveFlexibleTracks(&wide, 800, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 400), wide[0].base, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 350.0 / 3.0), wide[1].base, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 700.0 / 3.0), wide[2].base, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 50), wide[3].base, 0.001);
+
+    // Factors summing below 1 claim only their fraction of the leftover.
+    var partial = [_]Track{.{ .size = .{ .min = .auto, .max = .{ .flex = 0.5 } } }};
+    resolveFlexibleTracks(&partial, 200, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 100), partial[0].base, 0.001);
 }

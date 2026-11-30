@@ -25,6 +25,12 @@ export interface SnapshotOptions {
   canvasFallback?: CanvasFallbackPolicy;
   includeShadowDom?: boolean;
   enableLinks?: boolean;
+  /**
+   * Prepares the snapshot for raster output: the root loses its outer
+   * margin so the image starts at its border box, and JPEG resources become
+   * PNG because the native raster backend decodes PNG only.
+   */
+  imageTarget?: boolean;
 }
 
 /** Self-contained HTML plus browser-derived paged-media state and diagnostics. */
@@ -1411,6 +1417,7 @@ async function snapshotElement(
     const materializedInlineSvgs = await materializeInlineSvgs(clone, options, diagnostics);
     await materializeBackgroundImages(clone, options, diagnostics);
     await materializeImages(clone, options, diagnostics, materializedInlineSvgs);
+    if (options.imageTarget) await prepareImageTarget(clone, options, diagnostics);
     const pageStyle = readDefaultPageStyle(element.ownerDocument, options, diagnostics);
     return {
       clone,
@@ -3037,6 +3044,49 @@ async function materializeSvgResourceBlob(
     fallback: "rasterized-subtree",
   });
   return rasterizeBlobToPng(normalizedBlob);
+}
+
+/**
+ * Adapts a materialized snapshot for raster output. JPEG images and
+ * backgrounds are re-encoded losslessly as PNG through a canvas so the
+ * native raster backend, which decodes PNG only, can paint them.
+ */
+async function prepareImageTarget(root: Element, options: SnapshotOptions, diagnostics: Diagnostic[]): Promise<void> {
+  if (root instanceof HTMLElement || root instanceof SVGElement) root.style.setProperty("margin", "0px");
+  const jpeg = /^data:image\/(?:jpeg|jpg);/i;
+  const toPng = async (source: string): Promise<string> => rasterizeBlobToPng(await (await fetch(source)).blob());
+
+  const images = [...root.querySelectorAll("img")];
+  if (root.localName === "img") images.unshift(root as HTMLImageElement);
+  for (const image of images) {
+    const source = image.getAttribute("src") ?? "";
+    if (!jpeg.test(source)) continue;
+    try {
+      image.setAttribute("src", await toPng(source));
+    } catch (error) {
+      if (options.resourcePolicy === "error") throw new ResourceLoadError("JPEG image", { cause: error });
+      image.remove();
+      diagnostics.push({ code: "RESOURCE_OMITTED", severity: "warning", message: "JPEG image could not be converted for raster output", phase: "snapshot" });
+    }
+  }
+
+  const styled: Element[] = [...root.querySelectorAll<HTMLElement>("[style]")];
+  if (root.hasAttribute("style")) styled.unshift(root);
+  for (const element of styled) {
+    const style = (element as HTMLElement).style;
+    const backgroundImage = style?.getPropertyValue("background-image");
+    if (!backgroundImage || !/data:image\/(?:jpeg|jpg);/i.test(backgroundImage)) continue;
+    let converted = backgroundImage;
+    for (const match of backgroundImage.matchAll(/url\(\s*"?(data:image\/(?:jpeg|jpg);[^")]*)"?\s*\)/gi)) {
+      try {
+        converted = converted.replace(match[1]!, await toPng(match[1]!));
+      } catch (error) {
+        if (options.resourcePolicy === "error") throw new ResourceLoadError("JPEG background", { cause: error });
+        converted = converted.replace(match[0], "none");
+      }
+    }
+    style.setProperty("background-image", converted);
+  }
 }
 
 /** Resolves each authored background URL without disturbing native gradients. */

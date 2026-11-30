@@ -74,6 +74,8 @@
       .panel-heading { margin-bottom: 16px; }
       .panel-heading p { color: var(--muted); font-size: 14px; line-height: 1.55; margin: 6px 0 0; }
       .button-row { display: flex; flex-wrap: wrap; gap: 8px; }
+      #image-output img { display: block; max-width: 100%; height: auto; margin-top: 12px; border: 1px solid var(--line, #d8e0ec); }
+      #image-quality { min-height: 44px; }
       button {
         background: var(--control);
         border: 0;
@@ -272,6 +274,42 @@
           <div class="preview-empty">Generate a fixture to render its pages here.</div>
         </div>
         <textarea id="pdf-export" hidden aria-hidden="true"></textarea>
+      </section>
+
+      <section class="panel" aria-labelledby="image-export-title">
+        <div class="panel-heading">
+          <h3>Image export</h3>
+          <h2 id="image-export-title">Render a fixture or the DOM source to JPEG</h2>
+          <p>Uses the same snapshot, layout, and display list as the PDF, rasterized natively. Quality 0.8 means 80%, as in <code>canvas.toBlob</code>.</p>
+        </div>
+        <div class="benchmark-controls">
+          <label for="image-fixture">
+            Source
+            <select id="image-fixture">
+              <option value="invoice">Colored invoice (whole document)</option>
+              <option value="analytics">Analytics report with SVG charts</option>
+              <option value="operations">Rounded tables</option>
+              <option value="presentation">Presentation deck (landscape width)</option>
+              <option value="dom">DOM source element</option>
+            </select>
+          </label>
+          <label for="image-quality">
+            Quality <output id="image-quality-value" for="image-quality">80%</output>
+            <input id="image-quality" type="range" min="0" max="1" step="0.01" value="0.8">
+          </label>
+          <label for="image-scale">
+            Scale
+            <select id="image-scale">
+              <option value="1">1×</option>
+              <option value="2" selected>2×</option>
+              <option value="3">3×</option>
+            </select>
+          </label>
+          <button class="primary" id="image-render" type="button">Render image</button>
+          <button id="image-download" type="button" disabled>Download JPEG</button>
+        </div>
+        <p class="status" id="image-status" aria-live="polite">No image rendered yet.</p>
+        <div id="image-output"></div>
       </section>
 
       <section class="panel" aria-labelledby="benchmark-title">

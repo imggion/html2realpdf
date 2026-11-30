@@ -12,9 +12,11 @@ Read these local docs before changing code:
 
 ## Repo Summary
 
-- Zig/WebAssembly HTML-to-real-PDF renderer named `html2realpdf`; the pipeline now includes tokenizer, tolerant flat DOM, CSS cascade, flat Box Tree, HarfBuzz OpenType shaping, SheenBidi UAX #9, libunibreak UAX #14 for web/strict, layout, pagination, display list, TrueType font handling, image resources, PDF 1.7 output, and a typed npm wrapper.
+- Zig/WebAssembly HTML-to-real-PDF renderer named `html2realpdf`; the pipeline now includes tokenizer, tolerant flat DOM, CSS cascade, flat Box Tree, HarfBuzz OpenType shaping, SheenBidi UAX #9, libunibreak UAX #14 for web/strict, layout, pagination, display list, TrueType font handling, image resources, PDF 1.7 output, a native display-list rasterizer with a baseline JPEG encoder (`renderImage`), and a typed npm wrapper.
 - Zig version is `0.16.0`; use the 0.16 docs: https://ziglang.org/documentation/0.16.0/ and stdlib docs: https://ziglang.org/documentation/0.16.0/std/.
 - Active renderer source lives in `src/`; the npm package lives in `bindings/js/`; browser and snapshot verification live in `tests/web/`; the real React-ref integration fixture lives in `tests/react/`.
+- Native Linux artifacts that link libc (CLI, HarfBuzz/bidi/line-break tests, bidi integration, PDF/A fixture) build with LLVM + LLD: recent glibc crt objects (e.g. Arch) carry `.sframe` `R_X86_64_PC64` relocations that Zig 0.16's self-hosted ELF linker rejects.
+- Native HarfBuzz, SheenBidi, and libunibreak objects are built by `zig cc`/`zig c++` system commands with `-mcpu=baseline` when the target CPU is native: their cache key covers only the arguments, so a `.zig-cache` restored on another CI runner would otherwise reuse objects with unsupported instructions (`Illegal instruction` in `hb_font_create`).
 - `build.zig` defines the native executable from `src/main.zig`, the package/root module from `src/root.zig`, and the wasm executable from `src/wasm.zig`; reusable parser/tree modules are exported from `src/root.zig`.
 - `tests/web/` covers structural dumps plus real PDF generation, the embedded canvas viewer, complex invoice/report fixtures, download, DOM/ref rendering, SVG charts, transparent canvas resources, and the interactive `html2pdf.js` comparison.
 - `tests/benchmark/` owns shared timing, download-artifact, and PDF.js content-classification helpers plus the deterministic 30-page mixed-content stress report used by both native HTML and React benchmark surfaces.
@@ -23,9 +25,22 @@ Read these local docs before changing code:
 - `src/wpt_subset_test.zig` adapts three pinned upstream Web Platform Test scenarios into renderer-native geometry assertions; `src/robustness_test.zig` owns deterministic malformed-input, allocation-exhaustion, and large-document gates.
 - `docs/css-support.md` is the public, versioned CSS support contract; `src/css/properties.zig` is its machine-readable property inventory.
 - `src/layout/page_geometry.zig` owns typed page boxes, page-selector cascade, and named-page sequences. `src/layout/fragmentation.zig` consumes those sequences for variable-height page boundaries, facing-page resolution, break arbitration, and block-child propagation. Block, inline, table, Flex, and Grid formatters must use that shared fragmentainer model instead of duplicating modulo arithmetic.
+- `src/raster.zig` is the second display-list backend: it rasterizes one page into premultiplied RGBA8 in 64-row bands with analytic area coverage (`raster/coverage.zig`), flattened paths and stroke polygons (`raster/path.zig`), unhinted TrueType `glyf` outlines (`raster/glyph.zig`), and validated SVG documents (`raster/svg_paint.zig`). `src/encode/jpeg.zig` owns the baseline JFIF encoder with libjpeg quality scaling. Keep PDF output untouched by raster work; shared geometry hints such as `StrokeLine.border_side` must be ignored by `pdf.zig`. Avoid float `@min`/`@max`/`std.math.clamp` in per-pixel loops: WebAssembly lowers them to compiler-rt calls.
+- HTML strings rendered without a browser (Node entry `bindings/js/src/node.ts`, raw WASM) keep inline `<svg>` in the DOM: `src/inline_svg.zig` makes it a replaced element whose serialized markup carries the cascaded SVG properties (`Style.svg_declarations`: presentation attributes, inline styles, class rules, `var()`, `currentColor`), sized from `width`/`height`/`viewBox` like browsers. Its text never enters the page flow; unsupported or malformed SVG is omitted with `INLINE_SVG_UNSUPPORTED`/`INLINE_SVG_INVALID`, and non-embedded `<img>`/`url()` sources with `RESOURCE_OMITTED`, never fetched. `src/resources.zig` (ABI `html_resource_references_json`) lists external references with byte ranges for the Node `resourceResolver`. The browser path is unchanged because snapshots never send `<svg>` or external URLs.
+- The package `exports` select `dist/node.js` under the `node` condition (also `./node`); it re-exports the browser entry's names and overrides only `createRenderer`/`renderPdf`/`renderImage`. `Html2RealPdf` takes a `SourcePreparation` (browser snapshot or Node string preparation plus post-render policy checks).
+- Renders open a `font.ShapingCache` scope (`render.renderHtml`/`renderHtmlToImage`): HarfBuzz faces/fonts and parsed `font.Metrics` are reused per font byte slice until the render ends, because rebuilding faces (GSUB/GPOS sanitize) per run dominated render time. Font bytes must stay alive and unchanged for the scope; outside a scope `harfbuzz.shape` creates and destroys its own face. HarfBuzz cluster mapping is O(n log n) (`mapClusters`), since intrinsic measurement shapes whole paragraphs.
+- Layout memoizes intrinsic inline sizes per box (`State.intrinsic_cache`, `intrinsic.measureBoxInlineCached`); this relies on the Box Tree staying immutable during layout. CSS identifier comparison has an ASCII fast path; keep `syntax.identifierEquals` semantics (escapes, UTF-8) unchanged.
+- Grid explicit templates, line numbers, and spans stay capped at 64 tracks, while the implicit grid grows to `max_implicit_tracks` (10,000) with sparse occupancy and heap-allocated track positions; never reintroduce fixed-size per-track arrays. Grid fragmentation precomputes per-row break data so long grids stay linear.
+- Fragment and `PageCommand` clip stacks (`types.ClipPathStack`) are immutable shared slices and opacity paths are `*const box.OpacityGroupPath`, instead of 700/390-byte inline arrays copied through layout, pagination, and the display list. Every clip change builds a new stack (`appended`/`shifted`) in side storage: `LayoutDocument.side_storage` for layout (`State.side_allocator`) and `PagedDocument.side_storage` for per-page clips. Paged documents and display lists borrow those stores, so destroy them in reverse creation order.
+- The JS bridge reads WASM addresses and lengths unsigned (`withUnsignedAddresses`); linear memory can exceed 2 GiB on large documents.
+- The core CSS parser drops pseudo-element selectors from a selector list instead of discarding the rule (Tailwind preflight `*, ::before, ::after`). Grid `fr` tracks use the spec's "find the size of an fr" with min-content bases. In string mode `line-height` does not inherit and `normal` is 1.2em (browser snapshots inline computed values).
+- Auto-height image pages come from `PageSpec.fitContent` and `pagination.paginateAutoHeight` after layout runs without a fragmentainer (`page_height = null`), so forced breaks never split raster output. `render.renderHtmlToImage` enforces scale 0.5–4, width ≤ 4096 CSS px, quality 1–100 and ≤ 16,777,216 output pixels without clamping; ABI statuses `-7`/`-8` report option and size errors.
 - `src/pdfa.zig` owns optional PDF/A-3u policy, XMP and the pinned sRGB2014 asset;
   object IDs, associated-file streams, name trees, fonts and xref remain in
   `src/pdf.zig`. Never convert or re-render output to obtain conformance.
+- ABI v3 adds `render_html_to_image_with_context_json_options` plus
+  `image_result_width/height` on the shared result handle (see
+  `docs/wasm-abi.md`); ABI v2 attachment descriptors are unchanged.
 - ABI v2 carries render-local binary attachment descriptors; JSON contains no
   attachment bytes. The browser copies selected views before Worker transfer,
   validates WASM memory ranges, and frees temporary allocations on failure.
@@ -43,7 +58,7 @@ Read these local docs before changing code:
 - Text decorations retain combined line flags, color, thickness, and style through layout; double and wavy decorations remain vector stroke commands rather than raster effects.
 - The browser fixture set includes portrait reports and an A4 landscape presentation deck; keep both available from `tests/web/index.html` and in automated browser verification.
 - Browser pseudo-element snapshots resolve nested CSS counters before emitting synthetic text nodes; keep counter scope traversal in `bindings/js/src/snapshot.ts` rather than teaching the PDF core browser-only generated-content state.
-- `tests/react/` is an isolated Vite app that passes a mounted `forwardRef` report, controlled state, tables, SVG, and live canvas pixels through the public package API.
+- `tests/react/` is an isolated Vite app that passes a mounted `forwardRef` report, controlled state, tables, SVG, and live canvas pixels through the public package API. Its `ImageExport.jsx` panel renders the whole report, report sections, and standalone SVG chart components to JPEG with quality (default 0.8), scale, chroma, width, and background controls; `tests/web/index.html` has a matching fixture image panel, and `tests/web/e2e/image-render.spec.mjs` checks both plus recorded SSIM floors against Chromium screenshots and the PDF.js rendering of the same display list. `tests/web/e2e/inline-svg-parity.spec.mjs` compares the Node string path with the browser Element snapshot of the same markup (including `bindings/js/test/fixtures/report-document.html`), and `bindings/js/test/node.test.mjs` covers the Node entry through the package self-reference.
 - Its PDF export controls select ordinary PDF or PDF/A-3u and a local attachment
   with an explicit relationship. Export changes clear stale PDFs and benchmark
   artifacts; html2realpdf benchmark renders use the same options, while
@@ -94,7 +109,9 @@ Read these local docs before changing code:
 - `zig test src/dom.zig` runs the current inline DOM parser tests.
 - `zig test src/box.zig` runs the current inline Box Tree tests.
 - `zig test src/paged_media.zig` verifies margin-box slot geometry and page-counter expansion.
-- `zig test src/render.zig` runs the complete renderer/PDF pipeline tests.
+- `zig test src/render.zig` runs the complete renderer/PDF pipeline tests, including auto-height JPEG output.
+- `zig test src/resources.zig` runs external-reference discovery tests; inline SVG behavior is covered in `zig test src/render.zig` and the `ReleaseSafe` robustness gate.
+- `zig test src/raster.zig` runs rasterizer, path, coverage, glyph-outline, and SVG paint tests; `zig test src/encode/jpeg.zig` runs encoder table, quality, and determinism tests.
 - `zig test src/unicode_case.zig` verifies Unicode 17 full and language-sensitive case mappings.
 - `make test-wpt` runs the pinned renderer-native WPT subset.
 - `make test-robustness` runs the deterministic parser mutation corpus, allocation-exhaustion behavior, and a 30-plus-page native PDF gate in `ReleaseSafe`.
@@ -117,7 +134,7 @@ Read these local docs before changing code:
   local shell does not provide GitHub Actions OIDC identity.
 - `make test-harfbuzz` runs the native linked OpenType shaping gate; it is also part of `make test`.
 - `make test-bidi` and `make test-line-break` run the linked Unicode engines and the production-mode inline-layout gate; both are part of `make test`.
-- `zig fmt --check build.zig src/*.zig src/css/*.zig src/layout/*.zig src/paint/*.zig` checks Zig formatting.
+- `zig fmt --check build.zig src/*.zig src/css/*.zig src/layout/*.zig src/paint/*.zig src/raster/*.zig src/encode/*.zig` checks Zig formatting.
 - `make debug`, `make release`, `make deploy`, `make wasm`, `make wasm-small`, `make run`, `make react`, `make test`, `make test-verbose`, `make test-react`, and `make clean` wrap common commands.
 - `make test-debug-tokenizer` prints a tokenizer dump through the debug-only tokenizer test.
 - `make test-debug-dom` prints a DOM ASCII tree through the debug-only DOM test.

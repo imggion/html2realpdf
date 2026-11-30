@@ -87,8 +87,8 @@ const SvgCatalog = struct {
             resources.deinit(allocator);
         }
         for (list.commands.items, 0..) |page_command, command_index| {
-            if (page_command.command != .image or !svg.isDataUrl(page_command.command.image.source)) continue;
-            var document = try svg.parseDataUrl(allocator, page_command.command.image.source);
+            if (page_command.command != .image or !svg.isSource(page_command.command.image.source)) continue;
+            var document = try svg.parseSource(allocator, page_command.command.image.source);
             var owns_document = true;
             errdefer if (owns_document) document.deinit(allocator);
             var prepared_texts = try std.ArrayList(PreparedSvgText).initCapacity(allocator, document.texts.items.len);
@@ -730,25 +730,28 @@ fn pageContent(
     try writer.writeAll("q\n");
     var command_index: usize = 0;
     while (command_index < list.commands.items.len) {
-        const page_command = list.commands.items[command_index];
+        // Every page scans the whole list; only copy this page's commands,
+        // which are large.
+        const command_ref = &list.commands.items[command_index];
         defer command_index += 1;
-        if (page_command.page_index != page_index) continue;
+        if (command_ref.page_index != page_index) continue;
+        const page_command = command_ref.*;
         if (active_group_index) |active_index| {
             const active = opacity_groups[active_index];
             const direct_depth = active.depth + 1;
-            if (!opacityPathHasPrefix(page_command.opacity_groups, active.path, direct_depth)) continue;
+            if (!opacityPathHasPrefix(page_command.opacity_groups.*, active.path, direct_depth)) continue;
             if (page_command.opacity_groups.len > direct_depth) {
                 const nested_id = page_command.opacity_groups.ids[direct_depth];
                 const nested_index = findOpacityGroup(opacity_groups, page_index, nested_id) orelse continue;
                 try writeOpacityGroupInvocation(writer, alpha_usage, opacity_groups[nested_index], nested_index);
-                command_index = lastCommandInOpacityPrefix(list, command_index, page_index, page_command.opacity_groups, direct_depth + 1);
+                command_index = lastCommandInOpacityPrefix(list, command_index, page_index, page_command.opacity_groups.*, direct_depth + 1);
                 continue;
             }
         } else if (page_command.opacity_groups.len > 0) {
             const group_id = page_command.opacity_groups.ids[0];
             const group_index = findOpacityGroup(opacity_groups, page_index, group_id) orelse continue;
             try writeOpacityGroupInvocation(writer, alpha_usage, opacity_groups[group_index], group_index);
-            command_index = lastCommandInOpacityPrefix(list, command_index, page_index, page_command.opacity_groups, 1);
+            command_index = lastCommandInOpacityPrefix(list, command_index, page_index, page_command.opacity_groups.*, 1);
             continue;
         }
         const has_transform = !page_command.transform.isIdentity();
@@ -1216,11 +1219,11 @@ fn writeCommandClips(
     page_spec: pagination.PageSpec,
     command: display_list.PageCommand,
 ) !usize {
-    if (command.clip_paths.len > 0) {
+    if (command.clip_paths.items.len > 0) {
         for (command.clip_paths.slice()) |clip| {
             try writeClipRect(writer, page_spec, clip.rect, clip.radii, clip.transform);
         }
-        return command.clip_paths.len;
+        return command.clip_paths.items.len;
     }
     if (command.clip_rect) |clip| {
         try writeClipRect(writer, page_spec, clip, command.clip_radii, command.clip_transform);
@@ -1541,7 +1544,7 @@ fn clipRadiiEqual(left: ?@import("box.zig").ResolvedBorderRadii, right: ?@import
 }
 
 fn clipPathsEqual(left: @import("layout/types.zig").ClipPathStack, right: @import("layout/types.zig").ClipPathStack) bool {
-    if (left.len != right.len) return false;
+    if (left.items.len != right.items.len) return false;
     for (left.slice(), right.slice()) |a, b| {
         if (!clipRectsEqual(a.rect, b.rect) or
             !clipRadiiEqual(a.radii, b.radii) or
@@ -1639,7 +1642,7 @@ fn collectOpacityGroups(allocator: std.mem.Allocator, list: *const display_list.
                 .page_index = command.page_index,
                 .id = id,
                 .depth = depth,
-                .path = command.opacity_groups,
+                .path = command.opacity_groups.*,
                 .opacity = command.opacity_groups.values[depth],
             });
         }
@@ -1674,7 +1677,7 @@ fn lastCommandInOpacityPrefix(
     var index = start_index + 1;
     while (index < list.commands.items.len) : (index += 1) {
         const command = list.commands.items[index];
-        if (command.page_index != page_index or !opacityPathHasPrefix(command.opacity_groups, path, prefix_len)) break;
+        if (command.page_index != page_index or !opacityPathHasPrefix(command.opacity_groups.*, path, prefix_len)) break;
         last = index;
     }
     return last;
@@ -1890,7 +1893,7 @@ fn writeImageObjects(
     font_usage: *const FontUsage,
 ) !void {
     const writer = &output.writer;
-    if (svg.isDataUrl(image_command.source)) {
+    if (svg.isSource(image_command.source)) {
         const prepared = prepared_svg orelse return svg.Error.InvalidSvg;
         const content = try svgFormContent(allocator, prepared, image_command, font_usage);
         defer allocator.free(content);
@@ -2837,7 +2840,7 @@ fn continuesTextObject(
         next_command.clip_transform.approxEqual(page_command.clip_transform, 0.0001) and
         clipPathsEqual(next_command.clip_paths, page_command.clip_paths) and
         next_command.transform.approxEqual(page_command.transform, 0.0001) and
-        opacityPathsEqual(next_command.opacity_groups, page_command.opacity_groups) and
+        opacityPathsEqual(next_command.opacity_groups.*, page_command.opacity_groups.*) and
         @abs(next_command.opacity - page_command.opacity) <= 0.0001 and
         next_run.artifact == run.artifact and
         colorsEqual(next_run.color, run.color) and
@@ -3129,15 +3132,15 @@ test "serialize nested opacity as isolated PDF transparency groups" {
     inner_path.append(11, 0.4);
     var commands = try std.ArrayList(display_list.PageCommand).initCapacity(allocator, 3);
     defer commands.deinit(allocator);
-    try commands.append(allocator, .{ .page_index = 0, .opacity_groups = outer_path, .command = .{ .fill_rect = .{
+    try commands.append(allocator, .{ .page_index = 0, .opacity_groups = &outer_path, .command = .{ .fill_rect = .{
         .rect = .{ .width = 80, .height = 40 },
         .color = .{ .red = 1, .green = 0, .blue = 0 },
     } } });
-    try commands.append(allocator, .{ .page_index = 0, .opacity_groups = outer_path, .command = .{ .fill_rect = .{
+    try commands.append(allocator, .{ .page_index = 0, .opacity_groups = &outer_path, .command = .{ .fill_rect = .{
         .rect = .{ .x = 30, .width = 80, .height = 40 },
         .color = .{ .red = 0, .green = 0, .blue = 1 },
     } } });
-    try commands.append(allocator, .{ .page_index = 0, .opacity_groups = inner_path, .command = .{ .fill_rect = .{
+    try commands.append(allocator, .{ .page_index = 0, .opacity_groups = &inner_path, .command = .{ .fill_rect = .{
         .rect = .{ .x = 20, .y = 10, .width = 40, .height = 20 },
         .color = .{ .red = 0, .green = 1, .blue = 0 },
     } } });
@@ -3369,8 +3372,7 @@ test "serialize elliptical rounded paths and rounded clipping as PDF curves" {
 
 test "serialize nested rounded clips and asymmetric rounded borders" {
     const allocator = std.testing.allocator;
-    var clip_paths = @import("layout/types.zig").ClipPathStack{};
-    clip_paths.append(.{
+    const clip_items = [_]@import("layout/types.zig").ClipPath{ .{
         .owner_box = 0,
         .rect = .{ .x = 5, .y = 5, .width = 100, .height = 60 },
         .radii = .{
@@ -3379,8 +3381,7 @@ test "serialize nested rounded clips and asymmetric rounded borders" {
             .bottom_right = .{ .x = 20, .y = 10 },
             .bottom_left = .{ .x = 20, .y = 10 },
         },
-    });
-    clip_paths.append(.{
+    }, .{
         .owner_box = 1,
         .rect = .{ .x = 10, .y = 10, .width = 80, .height = 40 },
         .radii = .{
@@ -3389,7 +3390,8 @@ test "serialize nested rounded clips and asymmetric rounded borders" {
             .bottom_right = .{ .x = 12, .y = 6 },
             .bottom_left = .{ .x = 12, .y = 6 },
         },
-    });
+    } };
+    const clip_paths = @import("layout/types.zig").ClipPathStack{ .items = &clip_items };
     var commands = try std.ArrayList(display_list.PageCommand).initCapacity(allocator, 1);
     defer commands.deinit(allocator);
     try commands.append(allocator, .{
@@ -3632,7 +3634,9 @@ test "PDF/A enforces page, font-name and graphics nesting limits" {
     list.page_spec.width_points = 14401;
     try std.testing.expectError(error.PdfaInvalidPageSize, writeWithOptions(allocator, &list, .{ .conformance = .@"pdfa-3u" }));
     list.page_spec.width_points = 600;
-    for (0..10) |i| commands.items[0].opacity_groups.append(@intCast(i + 1), 0.5);
+    var deep_groups = @import("box.zig").OpacityGroupPath{};
+    for (0..10) |i| deep_groups.append(@intCast(i + 1), 0.5);
+    commands.items[0].opacity_groups = &deep_groups;
     try std.testing.expectError(error.PdfaGraphicsNestingTooDeep, writeWithOptions(allocator, &list, .{ .conformance = .@"pdfa-3u" }));
     var usage = try FontUsage.init(allocator, null);
     defer usage.deinit(allocator);

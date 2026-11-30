@@ -28,6 +28,7 @@ pub const ClipPath = types.ClipPath;
 pub const ClipPathStack = types.ClipPathStack;
 pub const Fragment = types.Fragment;
 pub const LayoutDocument = types.LayoutDocument;
+pub const SideStorage = types.SideStorage;
 pub const Options = types.Options;
 
 pub const ListMarkerContent = union(enum) {
@@ -54,6 +55,11 @@ pub fn layout(
     const margin_cache = try allocator.alloc(?block.MarginInfo, tree.boxes.items.len);
     defer allocator.free(margin_cache);
     @memset(margin_cache, null);
+    const intrinsic_cache = try allocator.alloc(?intrinsic.InlineSizes, tree.boxes.items.len);
+    defer allocator.free(intrinsic_cache);
+    @memset(intrinsic_cache, null);
+    const side_storage = try SideStorage.create(allocator);
+    errdefer side_storage.destroy();
     var pending_positioned = try std.ArrayList(positioned.Pending).initCapacity(allocator, 0);
     defer pending_positioned.deinit(allocator);
     var page_name_transitions = try std.ArrayList(PageNameTransition).initCapacity(allocator, tree.boxes.items.len * 2 + 1);
@@ -71,6 +77,8 @@ pub fn layout(
         .atomic_inline_baselines = options.atomic_inline_baselines,
         .web_sizing = options.web_sizing,
         .margin_cache = margin_cache,
+        .intrinsic_cache = intrinsic_cache,
+        .side_allocator = side_storage.allocator(),
         .pending_positioned = &pending_positioned,
         .page_name_transitions = &page_name_transitions,
         .blank_page_indices = &blank_page_indices,
@@ -105,6 +113,7 @@ pub fn layout(
         .blank_pages = blank_pages,
         .content_width = containing.width,
         .content_height = cursor_y,
+        .side_storage = side_storage,
     };
 }
 
@@ -119,6 +128,12 @@ const State = struct {
     atomic_inline_baselines: bool,
     web_sizing: bool,
     margin_cache: []?block.MarginInfo,
+    /// Intrinsic inline sizes per box. They depend only on the immutable box
+    /// subtree and fonts, while table, flex, and grid passes ask repeatedly.
+    intrinsic_cache: []?intrinsic.InlineSizes,
+    /// Allocates values the returned document owns but fragments share
+    /// (clip-path stacks, opacity-group paths).
+    side_allocator: std.mem.Allocator,
     pending_positioned: *std.ArrayList(positioned.Pending),
     page_name_transitions: *std.ArrayList(PageNameTransition),
     blank_page_indices: *std.ArrayList(usize),
@@ -172,7 +187,7 @@ const State = struct {
         fragment_start: usize,
         raw_rect: geometry.Rect,
         options: block.Options,
-    ) geometry.Rect {
+    ) !geometry.Rect {
         const source = self.tree.boxes.items[box_id];
         const style = source.style;
         var rect = raw_rect;
@@ -203,11 +218,11 @@ const State = struct {
             if (!clip_radii.hasRadius() and style.border_radius > 0) clip_radii = box.ResolvedBorderRadii.uniform(style.border_radius);
             clip_radii = clip_radii.inset(source.border).normalized(clip.width, clip.height);
             for (self.fragments.items[fragment_start + 1 ..]) |*fragment| {
-                fragment.appendClipPath(box_id, clip, if (clip_radii.hasRadius()) clip_radii else null);
+                try fragment.appendClipPath(self.side_allocator, box_id, clip, if (clip_radii.hasRadius()) clip_radii else null);
             }
         }
         if (self.web_sizing and (style.position == .relative or style.position == .sticky)) {
-            self.shiftRelativeFragments(box_id, fragment_start, resolved_containing.width, options.containing_block_height orelse resolved_containing.height);
+            try self.shiftRelativeFragments(box_id, fragment_start, resolved_containing.width, options.containing_block_height orelse resolved_containing.height);
         }
         return rect;
     }
@@ -236,7 +251,7 @@ const State = struct {
         self.next_line_id = checkpoint.next_line_id;
     }
 
-    pub fn shiftRelativeFragments(self: *State, box_id: box.BoxId, fragment_start: usize, containing_width: f32, containing_height: f32) void {
+    pub fn shiftRelativeFragments(self: *State, box_id: box.BoxId, fragment_start: usize, containing_width: f32, containing_height: f32) !void {
         const style = self.tree.boxes.items[box_id].style;
         const left = style.insets.left.resolve(containing_width);
         const right = style.insets.right.resolve(containing_width);
@@ -251,7 +266,7 @@ const State = struct {
         else
             0;
         const shift_y: f32 = if (top) |value| value else if (bottom) |value| -value else 0;
-        floats.shiftFragments(self.fragments.items[fragment_start..], shift_x, shift_y);
+        try floats.shiftFragments(self.side_allocator, self.fragments.items[fragment_start..], shift_x, shift_y);
         for (self.fragments.items[fragment_start..]) |*fragment| {
             fragment.positioned_group = box_id;
             fragment.z_index = style.z_index;
@@ -404,7 +419,7 @@ const State = struct {
         if (first_page_lines < orphans) {
             const shift = context.atomicShift(outer_y.*, @min(outer_height.*, page_height));
             if (shift > 0) {
-                floats.shiftFragments(self.fragments.items[fragment_start..], 0, shift);
+                try floats.shiftFragments(self.side_allocator, self.fragments.items[fragment_start..], 0, shift);
                 outer_y.* += shift;
             }
             return;
@@ -422,7 +437,7 @@ const State = struct {
         if (shift <= 0) return;
 
         for (self.fragments.items[fragment_start..]) |*fragment| {
-            if (fragment.rect.y >= split_y) floats.shiftFragment(fragment, 0, shift);
+            if (fragment.rect.y >= split_y) try floats.shiftFragment(self.side_allocator, fragment, 0, shift);
         }
         outer_height.* += shift;
     }
@@ -503,7 +518,7 @@ const State = struct {
     }
 
     pub fn measureIntrinsicInline(self: *State, box_id: box.BoxId) std.mem.Allocator.Error!intrinsic.InlineSizes {
-        return intrinsic.measureBoxInline(self.allocator, self.tree, box_id, self.font_registry, self.shaping_mode);
+        return intrinsic.measureBoxInlineCached(self.allocator, self.tree, box_id, self.font_registry, self.shaping_mode, self.intrinsic_cache);
     }
 
     pub fn marginInfo(self: *State, box_id: box.BoxId) block.MarginInfo {
@@ -548,6 +563,12 @@ const State = struct {
         if (element.tag != .a) return null;
 
         return self.attributeForBox(box_id, "href");
+    }
+
+    /// Inline `<svg>` boxes carry serialized markup; `<img>` uses `src`.
+    pub fn imageSourceForBox(self: *const State, box_id: box.BoxId) ?[]const u8 {
+        if (self.tree.boxes.items[box_id].replaced_source) |source| return source;
+        return self.attributeForBox(box_id, "src");
     }
 
     pub fn attributeForBox(self: *const State, box_id: box.BoxId, name: []const u8) ?[]const u8 {
@@ -3397,7 +3418,7 @@ test "Web nested rounded overflow clips survive on positioned descendants" {
     for (result.fragments.items) |fragment| {
         const color = fragment.background orelse continue;
         if (color.red != 1 or color.green != 0) continue;
-        try std.testing.expectEqual(@as(u8, 2), fragment.clip_paths.len);
+        try std.testing.expectEqual(@as(usize, 2), fragment.clip_paths.items.len);
         for (fragment.clip_paths.slice()) |clip| try std.testing.expect(clip.radii != null);
         try std.testing.expect(fragment.clip_paths.items[0].radii.?.top_left.x <
             fragment.clip_paths.items[1].radii.?.top_left.x);
@@ -3980,6 +4001,68 @@ test "Web Grid lays out named areas fixed and flexible tracks" {
     try std.testing.expectApproxEqAbs(@as(f32, 110), main.?.x, 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 190), main.?.width, 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 70), main.?.height, 0.01);
+}
+
+test "clip-path stacks are copy-on-write across fragment copies" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var original = types.Fragment{ .kind = .box, .source_box = 0, .rect = .{ .width = 10, .height = 10 } };
+    try original.appendClipPath(arena, 1, .{ .x = 5, .y = 5, .width = 50, .height = 50 }, null);
+    // Repeated table headers copy fragments and then shift the copies.
+    var copy = original;
+    copy.clip_paths = try copy.clip_paths.shifted(arena, 0, 100);
+    try std.testing.expectEqual(@as(f32, 5), original.clip_paths.items[0].rect.y);
+    try std.testing.expectEqual(@as(f32, 105), copy.clip_paths.items[0].rect.y);
+
+    // Appending past capacity keeps the outermost paths, like the former array.
+    var deep = types.ClipPathStack{};
+    for (0..types.ClipPathStack.capacity + 3) |index| deep = try deep.appended(arena, .{ .owner_box = index });
+    try std.testing.expectEqual(@as(usize, types.ClipPathStack.capacity), deep.items.len);
+    try std.testing.expectEqual(@as(box.BoxId, types.ClipPathStack.capacity - 1), deep.items[deep.items.len - 1].owner_box);
+
+    // Unclipped fragments share the empty stack and allocate nothing.
+    const empty = try types.ClipPathStack.shifted(.{}, arena, 3, 4);
+    try std.testing.expectEqual(@as(usize, 0), empty.items.len);
+}
+
+test "Web Grid places auto items past 64 implicit rows" {
+    const html = @import("html.zig");
+    const css = @import("css.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+    // 400 items in 6 columns need 67 rows; positions and occupancy used to
+    // stop at 64 tracks, so later rows read past fixed-size arrays.
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(allocator, "<div style='display:grid;grid-template-columns:repeat(6,40px);grid-auto-rows:10px;row-gap:2px'>");
+    for (0..400) |_| try source.appendSlice(allocator, "<div style='background:#ff0000'></div>");
+    try source.appendSlice(allocator, "</div>");
+
+    var tokens = try html.Tokenizer.tokenizeHtml(allocator, source.items);
+    defer tokens.deinit(allocator);
+    var document = try dom.Parser.parse(allocator, source.items, tokens.items);
+    defer document.deinit(allocator);
+    const styles = try css.styleArrayFromDocument(allocator, &document);
+    var tree = try box.Builder.build(allocator, &document, styles, document.root);
+    defer tree.deinit(allocator);
+    var result = try layout(allocator, &tree, &document, .{ .content_width = 300, .page_height = 200, .web_sizing = true });
+    defer result.deinit(allocator);
+
+    var cells: usize = 0;
+    var last_y: f32 = 0;
+    for (result.fragments.items) |fragment| {
+        if (fragment.background == null) continue;
+        try std.testing.expect(std.math.isFinite(fragment.rect.y));
+        try std.testing.expect(fragment.rect.y + 0.01 >= last_y);
+        last_y = fragment.rect.y;
+        cells += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 400), cells);
+    // Row 66 (zero-based) starts after 66 rows of 10px plus 2px gaps, and
+    // page breaks only push it further down.
+    try std.testing.expect(last_y >= 66 * 12);
 }
 
 test "Web Grid auto placement spans alignment and nested grids" {

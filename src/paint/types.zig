@@ -52,12 +52,23 @@ pub const StrokeRoundedBorder = struct {
     radii: box.ResolvedBorderRadii,
 };
 
+/// Identifies a straight line as one physical CSS border side. The PDF
+/// backend keeps stroking the centered line; the raster backend uses the
+/// border box and widths to paint the side's mitered trapezoid inside the box,
+/// as browsers do.
+pub const BorderSide = struct {
+    side: enum { top, right, bottom, left },
+    border_box: geometry.Rect,
+    widths: box.EdgeSizes,
+};
+
 pub const StrokeLine = struct {
     from: geometry.Point,
     to: geometry.Point,
     width: f32,
     color: geometry.Color,
     style: box.BorderStyle = .solid,
+    border_side: ?BorderSide = null,
 };
 
 pub const LinkAnnotation = struct {
@@ -149,7 +160,8 @@ pub const PageCommand = struct {
     clip_transform: geometry.AffineTransform = .identity,
     clip_paths: layout_types.ClipPathStack = .{},
     opacity: f32 = 1,
-    opacity_groups: box.OpacityGroupPath = .{},
+    /// Borrowed from the paged document's layout (see `Fragment`).
+    opacity_groups: *const box.OpacityGroupPath = &box.OpacityGroupPath.none,
     transform: geometry.AffineTransform = .identity,
 };
 

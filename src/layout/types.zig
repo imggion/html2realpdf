@@ -40,29 +40,39 @@ pub const ClipPath = struct {
     transform: geometry.AffineTransform = .identity,
 };
 
+/// Ancestor clip paths of a fragment, outermost first.
+///
+/// Fragments are copied through layout, pagination, and the display list,
+/// so the paths are immutable storage shared by those copies instead of an
+/// inline array in every fragment and command. Every change builds a new
+/// stack in the caller's allocator (`LayoutDocument`/`PagedDocument` side
+/// storage); unclipped fragments keep the empty stack and allocate nothing.
 pub const ClipPathStack = struct {
-    items: [8]ClipPath = @splat(.{}),
-    len: u8 = 0,
+    /// Deeper ancestors are dropped, as with the former fixed array.
+    pub const capacity = 8;
 
-    pub fn slice(self: *const @This()) []const ClipPath {
-        return self.items[0..self.len];
+    items: []const ClipPath = &.{},
+
+    pub fn slice(self: ClipPathStack) []const ClipPath {
+        return self.items;
     }
 
-    pub fn mutableSlice(self: *@This()) []ClipPath {
-        return self.items[0..self.len];
+    pub fn appended(self: ClipPathStack, allocator: std.mem.Allocator, path: ClipPath) !ClipPathStack {
+        if (self.items.len >= capacity) return self;
+        const items = try allocator.alloc(ClipPath, self.items.len + 1);
+        @memcpy(items[0..self.items.len], self.items);
+        items[self.items.len] = path;
+        return .{ .items = items };
     }
 
-    pub fn append(self: *@This(), path: ClipPath) void {
-        if (self.len >= self.items.len) return;
-        self.items[self.len] = path;
-        self.len += 1;
-    }
-
-    pub fn shift(self: *@This(), dx: f32, dy: f32) void {
-        for (self.mutableSlice()) |*path| {
+    pub fn shifted(self: ClipPathStack, allocator: std.mem.Allocator, dx: f32, dy: f32) !ClipPathStack {
+        if (self.items.len == 0) return self;
+        const items = try allocator.dupe(ClipPath, self.items);
+        for (items) |*path| {
             path.rect.x += dx;
             path.rect.y += dy;
         }
+        return .{ .items = items };
     }
 };
 
@@ -119,7 +129,8 @@ pub const Fragment = struct {
     positioned_group: ?box.BoxId = null,
     z_index: ?i32 = null,
     opacity: f32 = 1,
-    opacity_groups: box.OpacityGroupPath = .{},
+    /// Points into the layout's per-box table (or the shared empty path).
+    opacity_groups: *const box.OpacityGroupPath = &box.OpacityGroupPath.none,
     transform: geometry.AffineTransform = .identity,
     paint_order: usize = 0,
     link_url: ?[]const u8 = null,
@@ -135,12 +146,13 @@ pub const Fragment = struct {
 
     pub fn appendClipPath(
         self: *@This(),
+        allocator: std.mem.Allocator,
         owner_box: box.BoxId,
         rect: geometry.Rect,
         radii: ?box.ResolvedBorderRadii,
-    ) void {
-        const had_paths = self.clip_paths.len > 0;
-        self.clip_paths.append(.{
+    ) !void {
+        const had_paths = self.clip_paths.items.len > 0;
+        self.clip_paths = try self.clip_paths.appended(allocator, .{
             .owner_box = owner_box,
             .rect = rect,
             .radii = radii,
@@ -159,11 +171,37 @@ pub const LayoutDocument = struct {
     blank_pages: std.ArrayList(bool) = .empty,
     content_width: f32,
     content_height: f32,
+    /// Owns fragment clip-path stacks and opacity-group paths. Pagination
+    /// and display lists borrow it, so they must not outlive this document.
+    side_storage: ?*SideStorage = null,
 
     pub fn deinit(self: *LayoutDocument, allocator: std.mem.Allocator) void {
         self.fragments.deinit(allocator);
         self.page_names.deinit(allocator);
         self.blank_pages.deinit(allocator);
+        if (self.side_storage) |storage| storage.destroy();
+    }
+};
+
+/// Arena for small values that fragment copies share by reference. Heap
+/// allocated so documents can be moved while allocators point into it.
+pub const SideStorage = struct {
+    arena: std.heap.ArenaAllocator,
+
+    pub fn create(parent: std.mem.Allocator) !*SideStorage {
+        const storage = try parent.create(SideStorage);
+        storage.* = .{ .arena = .init(parent) };
+        return storage;
+    }
+
+    pub fn allocator(self: *SideStorage) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+
+    pub fn destroy(self: *SideStorage) void {
+        const parent = self.arena.child_allocator;
+        self.arena.deinit();
+        parent.destroy(self);
     }
 };
 

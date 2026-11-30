@@ -13,6 +13,7 @@ pub const Phase = enum {
     fragmentation,
     paint,
     pdf,
+    raster,
 };
 
 pub const Diagnostic = struct {

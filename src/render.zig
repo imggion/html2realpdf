@@ -15,6 +15,10 @@ const paged_media = @import("paged_media.zig");
 const pdf = @import("pdf.zig");
 const font = @import("font.zig");
 const diagnostics = @import("diagnostics.zig");
+const geometry = @import("geometry.zig");
+const raster = @import("raster.zig");
+const jpeg = @import("encode/jpeg.zig");
+const svg = @import("svg.zig");
 
 pub const Diagnostic = diagnostics.Diagnostic;
 pub const serializeDiagnostics = diagnostics.serialize;
@@ -79,12 +83,9 @@ pub fn renderHtml(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var diagnostic_list = try std.ArrayList(diagnostics.Diagnostic).initCapacity(arena, 0);
-
-    var tokens = try html.Tokenizer.tokenizeHtml(arena, source);
-    defer tokens.deinit(arena);
-
-    var document = try dom.Parser.parse(arena, source, tokens.items);
-    defer document.deinit(arena);
+    var shaping_cache: font.ShapingCache = .{};
+    font.beginShapingScope(&shaping_cache);
+    defer font.endShapingScope(&shaping_cache);
 
     const page_spec = if (options.custom_page_width_points != null and options.custom_page_height_points != null)
         pagination.PageSpec{
@@ -106,37 +107,13 @@ pub fn renderHtml(
         }
     }
 
-    const styles = try css.styleArrayFromDocumentWithContext(arena, &document, .{
-        .viewport_width = page_spec.contentWidthCssPx(),
-        .viewport_height = page_spec.contentHeightCssPx(),
-        .diagnostics = &diagnostic_list,
-    });
-    if (options.css_profile == .strict and diagnostic_list.items.len > 0) return Error.UnsupportedCss;
-    for (styles) |style| {
-        if (!style.layout_supported) return Error.UnsupportedDisplayLayout;
-        if ((style.display == .flex or style.display == .inlineFlex) and options.css_profile == .document) return Error.UnsupportedDisplayLayout;
-        if ((style.display == .grid or style.display == .inlineGrid) and options.css_profile == .document) return Error.UnsupportedDisplayLayout;
-        if (style.position != .static and options.css_profile == .document) return Error.UnsupportedPositionedLayout;
-        if (style.float_direction != .none and options.css_profile == .document) return Error.UnsupportedFloatLayout;
-        if (style.transform.len > 0 and options.css_profile == .document) return Error.UnsupportedTransform;
-        if (options.css_profile == .document and
-            (!std.ascii.eqlIgnoreCase(style.background_image, "none") or
-                !std.ascii.eqlIgnoreCase(style.box_shadow, "none") or
-                !std.ascii.eqlIgnoreCase(style.text_shadow, "none"))) return Error.UnsupportedPaintEffects;
-    }
-    var tree = try box.Builder.build(arena, &document, styles, document.root);
-    defer tree.deinit(arena);
-    try validateGlyphCoverage(&tree, options.font_registry);
-
-    var laid_out = try layout.layout(arena, &tree, &document, .{
-        .content_width = page_spec.contentWidthCssPx(),
-        .page_height = page_spec.contentHeightCssPx(),
-        .font_registry = options.font_registry,
-        .shaping_mode = if (options.css_profile == .document) .identity else .harfbuzz,
-        .atomic_inline_baselines = options.css_profile != .document,
-        .web_sizing = options.css_profile != .document,
+    var laid_out = try layoutSource(arena, source, .{
         .page_spec = page_spec,
+        .paged = true,
         .page_rules = options.page_rules,
+        .font_registry = options.font_registry,
+        .css_profile = options.css_profile,
+        .diagnostics = &diagnostic_list,
     });
     defer laid_out.deinit(arena);
 
@@ -153,7 +130,7 @@ pub fn renderHtml(
         laid_out.page_names.items,
         laid_out.blank_pages.items,
         options.font_registry,
-        if (options.css_profile == .document) .identity else .harfbuzz,
+        shapingMode(options.css_profile),
     );
 
     const temporary_pdf = try pdf.writeWithOptions(arena, &display, .{
@@ -161,7 +138,7 @@ pub fn renderHtml(
         .conformance = options.conformance,
         .attachments = options.attachments,
         .font_registry = options.font_registry,
-        .shaping_mode = if (options.css_profile == .document) .identity else .harfbuzz,
+        .shaping_mode = shapingMode(options.css_profile),
     });
     const owned_pdf = try output_allocator.dupe(u8, temporary_pdf);
     errdefer output_allocator.free(owned_pdf);
@@ -172,6 +149,248 @@ pub fn renderHtml(
         .page_count = pages.page_count,
         .diagnostics_json = diagnostics_json,
     };
+}
+
+/// Raster output limits enforced before layout or pixel allocation.
+pub const min_image_scale: f32 = 0.5;
+pub const max_image_scale: f32 = 4;
+pub const max_image_width_css: f32 = 4096;
+pub const max_image_pixels: usize = raster.max_output_pixels;
+
+pub const ImageFormat = enum { jpeg };
+pub const ChromaSubsampling = jpeg.ChromaSubsampling;
+
+pub const ImageOptions = struct {
+    format: ImageFormat = .jpeg,
+    /// CSS width of the canvas; the height follows the laid-out content.
+    width_css: f32 = 800,
+    /// Device pixels per CSS pixel.
+    scale: f32 = 1,
+    /// Encoder quality from 1 to 100 (libjpeg scale). Out-of-range values are
+    /// rejected rather than clamped so caller unit mistakes surface.
+    quality: u8 = 80,
+    subsampling: ChromaSubsampling = .@"4:2:0",
+    /// Opaque color under transparent content; JPEG has no alpha channel.
+    background: geometry.Color = geometry.Color.white,
+    font_registry: ?*const font.Registry = null,
+    css_profile: CssProfile = .web,
+};
+
+pub const ImageError = error{
+    InvalidImageWidth,
+    InvalidImageScale,
+    InvalidImageQuality,
+    OutputImageTooLarge,
+};
+
+pub const ImageResult = struct {
+    bytes: []u8,
+    width: usize,
+    height: usize,
+    diagnostics_json: []u8,
+
+    pub fn deinit(self: *ImageResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.bytes);
+        allocator.free(self.diagnostics_json);
+        self.* = undefined;
+    }
+};
+
+/// Renders HTML into one auto-height image through the same layout and
+/// display list as PDF output. Only the returned bytes and diagnostics are
+/// owned by `output_allocator`.
+pub fn renderHtmlToImage(
+    output_allocator: std.mem.Allocator,
+    source: []const u8,
+    options: ImageOptions,
+) !ImageResult {
+    if (!std.math.isFinite(options.width_css) or options.width_css < 1 or options.width_css > max_image_width_css) return ImageError.InvalidImageWidth;
+    if (!std.math.isFinite(options.scale) or options.scale < min_image_scale or options.scale > max_image_scale) return ImageError.InvalidImageScale;
+    if (options.quality < 1 or options.quality > 100) return ImageError.InvalidImageQuality;
+
+    var arena_state = std.heap.ArenaAllocator.init(output_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic_list = try std.ArrayList(diagnostics.Diagnostic).initCapacity(arena, 0);
+    var shaping_cache: font.ShapingCache = .{};
+    font.beginShapingScope(&shaping_cache);
+    defer font.endShapingScope(&shaping_cache);
+
+    const width_spec = pagination.PageSpec{
+        .width_points = options.width_css * geometry.css_px_to_pdf_points,
+        .height_points = options.width_css * geometry.css_px_to_pdf_points,
+    };
+    const laid_out = try layoutSource(arena, source, .{
+        .page_spec = width_spec,
+        .paged = false,
+        .font_registry = options.font_registry,
+        .css_profile = options.css_profile,
+        .diagnostics = &diagnostic_list,
+    });
+    const pages = try pagination.paginateAutoHeight(arena, &laid_out, width_spec);
+    const display = try display_list.build(arena, &pages);
+
+    const size = raster.pageSize(&display, 0, options.scale);
+    if (size.width > jpeg.max_dimension or size.height > jpeg.max_dimension or
+        size.width * size.height > max_image_pixels) return ImageError.OutputImageTooLarge;
+
+    const pixmap = try raster.renderPage(arena, &display, 0, .{
+        .scale = options.scale,
+        .font_registry = options.font_registry,
+        .shaping_mode = shapingMode(options.css_profile),
+        .diagnostics = &diagnostic_list,
+    });
+    const rgb = try raster.flattenToRgb(arena, pixmap, options.background);
+    const bytes = switch (options.format) {
+        .jpeg => try jpeg.encodeRgb(output_allocator, rgb, pixmap.width, pixmap.height, .{
+            .quality = options.quality,
+            .subsampling = options.subsampling,
+            .density_dpi = @intFromFloat(@round(96 * options.scale)),
+        }),
+    };
+    errdefer output_allocator.free(bytes);
+    const diagnostics_json = try diagnostics.serialize(output_allocator, diagnostic_list.items);
+    return .{ .bytes = bytes, .width = pixmap.width, .height = pixmap.height, .diagnostics_json = diagnostics_json };
+}
+
+fn shapingMode(profile: CssProfile) font.ShapingMode {
+    return if (profile == .document) .identity else .harfbuzz;
+}
+
+const LayoutRequest = struct {
+    page_spec: pagination.PageSpec,
+    /// False lays out continuously for auto-height raster pages.
+    paged: bool,
+    page_rules: []const PageRule = &.{},
+    font_registry: ?*const font.Registry,
+    css_profile: CssProfile,
+    diagnostics: *std.ArrayList(diagnostics.Diagnostic),
+};
+
+/// Parses, cascades, validates, and lays out `source` in the render arena.
+/// Shared by PDF and raster output so both consume the same fragments.
+fn layoutSource(arena: std.mem.Allocator, source: []const u8, request: LayoutRequest) !layout.LayoutDocument {
+    const tokens = try html.Tokenizer.tokenizeHtml(arena, source);
+    var document = try dom.Parser.parse(arena, source, tokens.items);
+    const page_spec = request.page_spec;
+
+    const styles = try css.styleArrayFromDocumentWithContext(arena, &document, .{
+        .viewport_width = page_spec.contentWidthCssPx(),
+        .viewport_height = page_spec.contentHeightCssPx(),
+        .diagnostics = request.diagnostics,
+    });
+    const profile = request.css_profile;
+    if (profile == .strict and request.diagnostics.items.len > 0) return Error.UnsupportedCss;
+    for (styles) |style| {
+        if (!style.layout_supported) return Error.UnsupportedDisplayLayout;
+        if ((style.display == .flex or style.display == .inlineFlex) and profile == .document) return Error.UnsupportedDisplayLayout;
+        if ((style.display == .grid or style.display == .inlineGrid) and profile == .document) return Error.UnsupportedDisplayLayout;
+        if (style.position != .static and profile == .document) return Error.UnsupportedPositionedLayout;
+        if (style.float_direction != .none and profile == .document) return Error.UnsupportedFloatLayout;
+        if (style.transform.len > 0 and profile == .document) return Error.UnsupportedTransform;
+        if (profile == .document and
+            (!std.ascii.eqlIgnoreCase(style.background_image, "none") or
+                !std.ascii.eqlIgnoreCase(style.box_shadow, "none") or
+                !std.ascii.eqlIgnoreCase(style.text_shadow, "none"))) return Error.UnsupportedPaintEffects;
+    }
+    var tree = try box.Builder.build(arena, &document, styles, document.root);
+    try validateGlyphCoverage(&tree, request.font_registry);
+    try validateReplacedSources(arena, &document, &tree, request.diagnostics);
+
+    const laid_out = try layout.layout(arena, &tree, &document, .{
+        .content_width = page_spec.contentWidthCssPx(),
+        .page_height = if (request.paged) page_spec.contentHeightCssPx() else null,
+        .font_registry = request.font_registry,
+        .shaping_mode = shapingMode(profile),
+        .atomic_inline_baselines = profile != .document,
+        .web_sizing = profile != .document,
+        .page_spec = if (request.paged) page_spec else null,
+        .page_rules = request.page_rules,
+    });
+    try reportExternalBackgrounds(arena, &laid_out, request.diagnostics);
+    return laid_out;
+}
+
+/// Checks replaced-element sources that only HTML strings rendered without a
+/// browser can carry; browser snapshots always embed validated data URLs.
+///
+/// Inline `<svg>` subtrees cannot fall back to browser rasterization, so one
+/// that fails validation keeps its layout box, paints nothing, and is
+/// reported. Callers map the codes onto their policies:
+/// `INLINE_SVG_UNSUPPORTED` (valid SVG outside the native subset),
+/// `INLINE_SVG_INVALID` (malformed or over the size limits), and
+/// `RESOURCE_OMITTED` (an `<img>` whose `src` is not embedded data; the core
+/// never fetches).
+fn validateReplacedSources(
+    arena: std.mem.Allocator,
+    document: *const dom.Document,
+    tree: *box.BoxTree,
+    collector: *std.ArrayList(diagnostics.Diagnostic),
+) !void {
+    for (tree.boxes.items) |*source_box| {
+        if (source_box.kind != .replaced) continue;
+        const source = source_box.replaced_source orelse {
+            const node_id = source_box.node orelse continue;
+            const element = switch (document.nodes.items[node_id].kind) {
+                .element => |value| value,
+                else => continue,
+            };
+            const src = elementAttribute(element, "src") orelse continue;
+            if (src.len == 0 or display_list.isEmbeddedImageSource(src)) continue;
+            source_box.replaced_source = "";
+            try collector.append(arena, .{
+                .code = "RESOURCE_OMITTED",
+                .severity = .warning,
+                .message = try std.fmt.allocPrint(arena, "Image resource is not embedded data and was omitted: {s}", .{src}),
+                .phase = .paint,
+            });
+            continue;
+        };
+        if (!svg.isMarkup(source)) continue;
+
+        var parsed = svg.parseSource(arena, source) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            source_box.replaced_source = "";
+            const unsupported = err == svg.Error.UnsupportedSvg;
+            try collector.append(arena, .{
+                .code = if (unsupported) "INLINE_SVG_UNSUPPORTED" else "INLINE_SVG_INVALID",
+                .severity = .warning,
+                .message = if (unsupported)
+                    "Inline SVG uses features outside the native vector subset and was omitted"
+                else
+                    "Inline SVG is malformed or exceeds the SVG limits and was omitted",
+                .phase = .paint,
+            });
+            continue;
+        };
+        parsed.deinit(arena);
+    }
+}
+
+fn reportExternalBackgrounds(
+    arena: std.mem.Allocator,
+    laid_out: *const layout.LayoutDocument,
+    collector: *std.ArrayList(diagnostics.Diagnostic),
+) !void {
+    var reported: std.StringHashMapUnmanaged(void) = .empty;
+    for (laid_out.fragments.items) |fragment| {
+        const url = display_list.firstExternalBackground(fragment.background_image) orelse continue;
+        const entry = try reported.getOrPut(arena, url);
+        if (entry.found_existing) continue;
+        try collector.append(arena, .{
+            .code = "RESOURCE_OMITTED",
+            .severity = .warning,
+            .message = try std.fmt.allocPrint(arena, "Background image is not embedded data and was omitted: {s}", .{url}),
+            .phase = .paint,
+        });
+    }
+}
+
+fn elementAttribute(element: dom.Element, name: []const u8) ?[]const u8 {
+    for (element.attributes) |attribute| {
+        if (std.ascii.eqlIgnoreCase(attribute.name, name)) return attribute.value;
+    }
+    return null;
 }
 
 fn validateGlyphCoverage(tree: *const box.BoxTree, registry: ?*const font.Registry) Error!void {
@@ -638,4 +857,303 @@ test "PDF/A rejects invalid native fonts and page rules before layout" {
     try std.testing.expectError(error.InvalidFont, renderHtml(allocator, "<p>x</p>", .{ .conformance = .@"pdfa-3u", .font_registry = &registry }));
     try std.testing.expectError(error.PdfaInvalidPageSize, renderHtml(allocator, "<p>x</p>", .{ .conformance = .@"pdfa-3u", .custom_page_width_points = std.math.inf(f32), .custom_page_height_points = 800 }));
     try std.testing.expectError(error.PdfaInvalidPageSize, renderHtml(allocator, "<p>x</p>", .{ .conformance = .@"pdfa-3u", .page_rules = &.{.{ .height_points = 14401 }} }));
+}
+
+test "render HTML into an auto-height JPEG" {
+    const allocator = std.testing.allocator;
+    var result = try renderHtmlToImage(
+        allocator,
+        "<div style='padding:20px;background:#2563eb;color:white;border-radius:12px'><h1 style='margin:0'>Image</h1><p style='margin:8px 0 0'>Rendered to pixels.</p></div>",
+        .{ .width_css = 320, .scale = 2 },
+    );
+    defer result.deinit(allocator);
+    try std.testing.expect(std.mem.startsWith(u8, result.bytes, &.{ 0xFF, 0xD8, 0xFF, 0xE0 }));
+    try std.testing.expectEqual(@as(usize, 640), result.width);
+    try std.testing.expect(result.height > 100 and result.height < 400);
+    try std.testing.expectEqualStrings("[]", result.diagnostics_json);
+}
+
+test "auto-height images ignore forced page breaks" {
+    const allocator = std.testing.allocator;
+    var result = try renderHtmlToImage(
+        allocator,
+        "<div style='height:40px'>one</div><div style='height:40px;break-before:page'>two</div>",
+        .{ .width_css = 100 },
+    );
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 80), result.height);
+}
+
+test "reject invalid raster options without clamping" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(ImageError.InvalidImageQuality, renderHtmlToImage(allocator, "<p>x</p>", .{ .quality = 0 }));
+    try std.testing.expectError(ImageError.InvalidImageQuality, renderHtmlToImage(allocator, "<p>x</p>", .{ .quality = 101 }));
+    try std.testing.expectError(ImageError.InvalidImageScale, renderHtmlToImage(allocator, "<p>x</p>", .{ .scale = 8 }));
+    try std.testing.expectError(ImageError.InvalidImageScale, renderHtmlToImage(allocator, "<p>x</p>", .{ .scale = std.math.nan(f32) }));
+    try std.testing.expectError(ImageError.InvalidImageWidth, renderHtmlToImage(allocator, "<p>x</p>", .{ .width_css = 5000 }));
+    try std.testing.expectError(ImageError.OutputImageTooLarge, renderHtmlToImage(allocator, "<div style='height:70000px'></div>", .{ .width_css = 100 }));
+}
+
+test "JPEG images inside HTML produce a raster diagnostic instead of an error" {
+    const allocator = std.testing.allocator;
+    const jpeg_bytes = [_]u8{ 0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x02, 0x00, 0x03, 0x03, 0x01, 0x11, 0x00 };
+    var encoded: [std.base64.standard.Encoder.calcSize(jpeg_bytes.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&encoded, &jpeg_bytes);
+    const source = try std.fmt.allocPrint(allocator, "<img src=\"data:image/jpeg;base64,{s}\" width=\"30\" height=\"20\">", .{encoded});
+    defer allocator.free(source);
+    var result = try renderHtmlToImage(allocator, source, .{ .width_css = 60 });
+    defer result.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, result.diagnostics_json, "\"code\":\"IMAGE_FORMAT_NOT_RASTERIZED\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.diagnostics_json, "\"phase\":\"raster\"") != null);
+}
+
+const InlineSvgProbe = struct {
+    arena_state: std.heap.ArenaAllocator,
+    laid_out: layout.LayoutDocument,
+    diagnostics: std.ArrayList(diagnostics.Diagnostic),
+
+    fn init(source: []const u8, profile: CssProfile, width_css: f32) !InlineSvgProbe {
+        var probe = InlineSvgProbe{
+            .arena_state = std.heap.ArenaAllocator.init(std.testing.allocator),
+            .laid_out = undefined,
+            .diagnostics = .empty,
+        };
+        errdefer probe.arena_state.deinit();
+        const arena = probe.arena_state.allocator();
+        const spec = pagination.PageSpec{
+            .width_points = width_css * geometry.css_px_to_pdf_points,
+            .height_points = width_css * geometry.css_px_to_pdf_points,
+        };
+        probe.laid_out = try layoutSource(arena, source, .{
+            .page_spec = spec,
+            .paged = false,
+            .font_registry = null,
+            .css_profile = profile,
+            .diagnostics = &probe.diagnostics,
+        });
+        return probe;
+    }
+
+    fn deinit(self: *InlineSvgProbe) void {
+        self.arena_state.deinit();
+    }
+
+    /// Replaced fragments in document order.
+    fn replaced(self: *const InlineSvgProbe, index: usize) !layout.Fragment {
+        var seen: usize = 0;
+        for (self.laid_out.fragments.items) |fragment| {
+            if (fragment.kind != .replaced) continue;
+            if (seen == index) return fragment;
+            seen += 1;
+        }
+        return error.TestExpectedReplacedFragment;
+    }
+
+    fn hasText(self: *const InlineSvgProbe, needle: []const u8) bool {
+        for (self.laid_out.fragments.items) |fragment| {
+            const text = fragment.text orelse continue;
+            if (std.mem.indexOf(u8, text, needle) != null) return true;
+        }
+        return false;
+    }
+
+    fn hasDiagnostic(self: *const InlineSvgProbe, code: []const u8) bool {
+        for (self.diagnostics.items) |item| {
+            if (std.mem.eql(u8, item.code, code)) return true;
+        }
+        return false;
+    }
+
+    fn contentSize(fragment: layout.Fragment) [2]f32 {
+        const rect = fragment.image_content_rect orelse fragment.rect;
+        return .{ rect.width, rect.height };
+    }
+};
+
+test "inline SVG is one replaced element and its text never enters the page flow" {
+    var probe = try InlineSvgProbe.init(
+        "<div style='width:300px'><p>Before</p><svg width='40' height='20' viewBox='0 0 40 20'>" ++
+            "<title>Hidden title</title><rect width='40' height='20' fill='#ff0000'/>" ++
+            "<text x='2' y='14'>Leaked label</text></svg><p>After</p></div>",
+        .web,
+        400,
+    );
+    defer probe.deinit();
+
+    try std.testing.expect(probe.hasText("Before") and probe.hasText("After"));
+    try std.testing.expect(!probe.hasText("Leaked") and !probe.hasText("Hidden"));
+    const fragment = try probe.replaced(0);
+    const source = fragment.image_source.?;
+    try std.testing.expect(svg.isMarkup(source));
+    try std.testing.expectEqual([2]f32{ 40, 20 }, InlineSvgProbe.contentSize(fragment));
+
+    var document = try svg.parseSource(std.testing.allocator, source);
+    defer document.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), document.shapes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), document.texts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), probe.diagnostics.items.len);
+}
+
+test "inline SVG size follows attributes, viewBox, and author CSS" {
+    var probe = try InlineSvgProbe.init(
+        "<div style='width:300px'>" ++
+            "<div><svg viewBox='0 0 200 100'><rect width='1' height='1'/></svg></div>" ++
+            "<div><svg width='120' viewBox='0 0 200 100'><rect width='1' height='1'/></svg></div>" ++
+            "<div><svg height='50' viewBox='0 0 200 100'><rect width='1' height='1'/></svg></div>" ++
+            "<div><svg style='width:50%' viewBox='0 0 200 100'><rect width='1' height='1'/></svg></div>" ++
+            "<div><svg width='100%' height='80' viewBox='0 0 200 100'><rect width='1' height='1'/></svg></div>" ++
+            "<div><svg width='24' height='24' style='width:12px;height:12px'><rect width='1' height='1'/></svg></div>" ++
+            "<div><svg viewBox='0 0 120 32' style='height:16px;width:auto'><rect width='1' height='1'/></svg></div>" ++
+            "</div>",
+        .web,
+        400,
+    );
+    defer probe.deinit();
+
+    // viewBox only: fills the container, height from the ratio.
+    try std.testing.expectEqual([2]f32{ 300, 150 }, InlineSvgProbe.contentSize(try probe.replaced(0)));
+    // One dimension: the other follows the viewBox ratio.
+    try std.testing.expectEqual([2]f32{ 120, 60 }, InlineSvgProbe.contentSize(try probe.replaced(1)));
+    try std.testing.expectEqual([2]f32{ 100, 50 }, InlineSvgProbe.contentSize(try probe.replaced(2)));
+    // CSS width with the viewBox ratio.
+    try std.testing.expectEqual([2]f32{ 150, 75 }, InlineSvgProbe.contentSize(try probe.replaced(3)));
+    // Percentage attribute plus a fixed height, like browsers.
+    try std.testing.expectEqual([2]f32{ 300, 80 }, InlineSvgProbe.contentSize(try probe.replaced(4)));
+    // Author CSS overrides the presentation attributes.
+    try std.testing.expectEqual([2]f32{ 12, 12 }, InlineSvgProbe.contentSize(try probe.replaced(5)));
+    // A CSS height keeps the viewBox ratio instead of filling the container.
+    try std.testing.expectEqual([2]f32{ 60, 16 }, InlineSvgProbe.contentSize(try probe.replaced(6)));
+}
+
+test "inline SVG paints resolve currentColor, classes, and var() through the cascade" {
+    var probe = try InlineSvgProbe.init(
+        "<style>.chart{--brand:#00ff00}.chart .bar{fill:var(--brand);stroke-width:2}.icon{color:#0000ff}" ++
+            ".label{font-size:0.75rem;font-weight:700}</style>" ++
+            "<div class='chart' style='font-family:\"Noto Sans\",sans-serif'><svg class='icon' width='20' height='10' viewBox='0 0 20 10'>" ++
+            "<rect class='bar' width='5' height='10'/><rect x='5' width='5' height='10' fill='currentColor'/>" ++
+            "<rect x='10' width='5' height='10' style='fill:#ff0000' fill='#000000'/>" ++
+            "<text class='label' x='0' y='9'>A</text></svg></div>",
+        .strict,
+        200,
+    );
+    defer probe.deinit();
+
+    // SVG properties are recorded for the SVG, not reported as unsupported HTML CSS.
+    try std.testing.expectEqual(@as(usize, 0), probe.diagnostics.items.len);
+    var document = try svg.parseSource(std.testing.allocator, (try probe.replaced(0)).image_source.?);
+    defer document.deinit(std.testing.allocator);
+    const shapes = document.shapes.items;
+    try std.testing.expectEqual(@as(usize, 3), shapes.len);
+    try std.testing.expectEqual(geometry.Color{ .red = 0, .green = 1, .blue = 0 }, shapes[0].style.fill.?);
+    try std.testing.expectEqual(@as(f32, 2), shapes[0].style.stroke_width);
+    try std.testing.expectEqual(geometry.Color{ .red = 0, .green = 0, .blue = 1 }, shapes[1].style.fill.?);
+    // Inline style beats the presentation attribute.
+    try std.testing.expectEqual(geometry.Color{ .red = 1, .green = 0, .blue = 0 }, shapes[2].style.fill.?);
+    // rem units arrive as computed px.
+    const text_style = document.texts.items[0].style;
+    try std.testing.expectEqual(@as(f32, 12), text_style.font_size);
+    try std.testing.expectEqual(svg.FontWeight.bold, text_style.font_weight);
+    try std.testing.expectEqualStrings("\"Noto Sans\",sans-serif", text_style.font_family.slice());
+}
+
+test "inline SVG participates in flex and grid layout" {
+    var probe = try InlineSvgProbe.init(
+        "<div style='display:flex;width:300px;gap:10px'><svg width='40' height='30' viewBox='0 0 40 30'><rect width='1' height='1'/></svg>" ++
+            "<div style='flex:1'>text</div></div>" ++
+            "<div style='display:grid;grid-template-columns:100px 1fr;width:300px'><div>cell</div>" ++
+            "<svg viewBox='0 0 10 5' style='width:100%;display:block'><rect width='1' height='1'/></svg></div>",
+        .web,
+        400,
+    );
+    defer probe.deinit();
+
+    const flex_item = try probe.replaced(0);
+    try std.testing.expectEqual([2]f32{ 40, 30 }, InlineSvgProbe.contentSize(flex_item));
+    try std.testing.expectApproxEqAbs(@as(f32, 0), flex_item.rect.x, 0.01);
+    const grid_item = try probe.replaced(1);
+    try std.testing.expectApproxEqAbs(@as(f32, 100), grid_item.rect.x, 0.01);
+    try std.testing.expectEqual([2]f32{ 200, 100 }, InlineSvgProbe.contentSize(grid_item));
+}
+
+test "unsupported and malformed inline SVG keep their box, paint nothing, and are reported" {
+    var probe = try InlineSvgProbe.init(
+        "<svg width='20' height='20'><foreignObject width='20' height='20'><div>Leaked html</div></foreignObject></svg>" ++
+            "<svg width='30' height='10' viewBox='0 0 0 0'><rect width='1' height='1'/></svg>",
+        .document,
+        200,
+    );
+    defer probe.deinit();
+
+    try std.testing.expect(!probe.hasText("Leaked"));
+    try std.testing.expect(probe.hasDiagnostic("INLINE_SVG_UNSUPPORTED"));
+    try std.testing.expect(probe.hasDiagnostic("INLINE_SVG_INVALID"));
+    const unsupported = try probe.replaced(0);
+    try std.testing.expectEqualStrings("", unsupported.image_source.?);
+    try std.testing.expectEqual([2]f32{ 20, 20 }, InlineSvgProbe.contentSize(unsupported));
+    try std.testing.expectEqualStrings("", (try probe.replaced(1)).image_source.?);
+
+    // The omitted SVG neither fails the PDF nor paints a placeholder.
+    const allocator = std.testing.allocator;
+    var result = try renderHtml(allocator, "<svg width='20' height='20'><foreignObject/></svg><p>ok</p>", .{});
+    defer result.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, result.diagnostics_json, "INLINE_SVG_UNSUPPORTED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.bytes, "/Subtype /Form") == null);
+}
+
+test "inline SVG renders as a native PDF form and as raster pixels" {
+    const allocator = std.testing.allocator;
+    const source = "<div style='margin:0'><svg width='20' height='10' viewBox='0 0 20 10'><rect width='10' height='10' fill='#ff0000'/>" ++
+        "<rect x='10' width='10' height='10' fill='#0000ff'/></svg></div>";
+    var pdf_result = try renderHtml(allocator, source, .{});
+    defer pdf_result.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, pdf_result.bytes, "/Subtype /Form") != null);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var collector: std.ArrayList(diagnostics.Diagnostic) = .empty;
+    const spec = pagination.PageSpec{ .width_points = 20 * geometry.css_px_to_pdf_points, .height_points = 20 * geometry.css_px_to_pdf_points };
+    const laid_out = try layoutSource(arena, "<body style='margin:0'>" ++ source ++ "</body>", .{
+        .page_spec = spec,
+        .paged = false,
+        .font_registry = null,
+        .css_profile = .web,
+        .diagnostics = &collector,
+    });
+    const pages = try pagination.paginateAutoHeight(arena, &laid_out, spec);
+    const display = try display_list.build(arena, &pages);
+    const pixmap = try raster.renderPage(arena, &display, 0, .{ .scale = 1, .font_registry = null, .shaping_mode = .harfbuzz, .diagnostics = &collector });
+    try std.testing.expectEqual(@as(usize, 0), collector.items.len);
+    const left = pixmap.pixels[(5 * pixmap.width + 5) * 4 ..][0..4];
+    const right = pixmap.pixels[(5 * pixmap.width + 15) * 4 ..][0..4];
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, left);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, right);
+}
+
+test "CSS on SVG descendants never trips HTML profile checks" {
+    const allocator = std.testing.allocator;
+    var result = try renderHtml(
+        allocator,
+        "<style>.spin{transform:rotate(45deg);position:absolute}</style><svg width='10' height='10' viewBox='0 0 10 10'><g class='spin'><rect width='5' height='5'/></g></svg>",
+        .{},
+    );
+    defer result.deinit(allocator);
+    try std.testing.expect(std.mem.startsWith(u8, result.bytes, "%PDF-1.7"));
+}
+
+test "external image and background URLs are omitted with diagnostics instead of failing" {
+    const allocator = std.testing.allocator;
+    const source = "<img src='https://example.com/logo.png' width='10' height='10'>" ++
+        "<div style='height:10px;background:url(https://example.com/bg.png) #eee'>x</div>" ++
+        "<p style='background-image:url(\"https://example.com/bg.png\")'>again</p>";
+    var pdf_result = try renderHtml(allocator, source, .{ .css_profile = .web });
+    defer pdf_result.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, pdf_result.diagnostics_json, "logo.png") != null);
+    // One diagnostic per distinct background URL.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, pdf_result.diagnostics_json, "bg.png"));
+    try std.testing.expect(std.mem.indexOf(u8, pdf_result.bytes, "/Subtype /Image") == null);
+
+    var image = try renderHtmlToImage(allocator, source, .{ .width_css = 60 });
+    defer image.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, image.diagnostics_json, "RESOURCE_OMITTED"));
 }

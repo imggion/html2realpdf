@@ -133,6 +133,36 @@ pub fn measureBoxInline(
     registry: ?*const font.Registry,
     shaping_mode: font.ShapingMode,
 ) std.mem.Allocator.Error!InlineSizes {
+    return measureBoxInlineCached(allocator, tree, box_id, registry, shaping_mode, null);
+}
+
+/// `measureBoxInline` with per-box memoization for one layout. Results are a
+/// pure function of the box subtree, fonts, and shaping mode, so `cache`
+/// (indexed by box id) may be shared by every caller in that layout.
+pub fn measureBoxInlineCached(
+    allocator: std.mem.Allocator,
+    tree: *const box.BoxTree,
+    box_id: box.BoxId,
+    registry: ?*const font.Registry,
+    shaping_mode: font.ShapingMode,
+    cache: ?[]?InlineSizes,
+) std.mem.Allocator.Error!InlineSizes {
+    if (cache) |entries| {
+        if (entries[box_id]) |known| return known;
+    }
+    const measured = try measureBoxInlineUncached(allocator, tree, box_id, registry, shaping_mode, cache);
+    if (cache) |entries| entries[box_id] = measured;
+    return measured;
+}
+
+fn measureBoxInlineUncached(
+    allocator: std.mem.Allocator,
+    tree: *const box.BoxTree,
+    box_id: box.BoxId,
+    registry: ?*const font.Registry,
+    shaping_mode: font.ShapingMode,
+    cache: ?[]?InlineSizes,
+) std.mem.Allocator.Error!InlineSizes {
     const source = tree.boxes.items[box_id];
     if (source.kind == .replaced) {
         const width = source.intrinsic_width orelse 24;
@@ -140,10 +170,10 @@ pub fn measureBoxInline(
     }
     if (source.text) |text| return measureTextIntrinsic(allocator, text, source.style, source.language, registry, shaping_mode);
     if (source.style.display == .flex or source.style.display == .inlineFlex) {
-        return measureFlexInline(allocator, tree, box_id, registry, shaping_mode);
+        return measureFlexInline(allocator, tree, box_id, registry, shaping_mode, cache);
     }
     if (source.style.display == .grid or source.style.display == .inlineGrid) {
-        return measureGridInline(allocator, tree, box_id, registry, shaping_mode);
+        return measureGridInline(allocator, tree, box_id, registry, shaping_mode, cache);
     }
 
     var result = InlineSizes{};
@@ -167,7 +197,7 @@ pub fn measureBoxInline(
             pending_space = 0;
             first_line = false;
         } else {
-            const measured = try measureBoxInline(allocator, tree, child_id, registry, shaping_mode);
+            const measured = try measureBoxInlineCached(allocator, tree, child_id, registry, shaping_mode, cache);
             const contribution = resolveChildContribution(child_box, measured);
             if (line_children) {
                 const collapses = collapsesSpaces(child_box);
@@ -222,6 +252,7 @@ fn measureGridInline(
     box_id: box.BoxId,
     registry: ?*const font.Registry,
     shaping_mode: font.ShapingMode,
+    cache: ?[]?InlineSizes,
 ) std.mem.Allocator.Error!InlineSizes {
     const source = tree.boxes.items[box_id];
     const column_count = @min(gridTrackCount(source.style.grid_template_columns), 32);
@@ -235,7 +266,7 @@ fn measureGridInline(
         const child_box = tree.boxes.items[child_id];
         child = child_box.next_sibling;
         if (child_box.style.position == .absolute or child_box.style.position == .fixed) continue;
-        var measured = resolveChildContribution(child_box, try measureBoxInline(allocator, tree, child_id, registry, shaping_mode));
+        var measured = resolveChildContribution(child_box, try measureBoxInlineCached(allocator, tree, child_id, registry, shaping_mode, cache));
         if (gridItemTransferredInlineSize(source.style, child_box, source_index, column_count)) |transferred| {
             measured.min_content = @max(measured.min_content, transferred);
             measured.max_content = @max(measured.max_content, transferred);
@@ -436,6 +467,7 @@ fn measureFlexInline(
     box_id: box.BoxId,
     registry: ?*const font.Registry,
     shaping_mode: font.ShapingMode,
+    cache: ?[]?InlineSizes,
 ) std.mem.Allocator.Error!InlineSizes {
     const source = tree.boxes.items[box_id];
     const row_axis = source.style.flex_direction.isRow();
@@ -447,7 +479,7 @@ fn measureFlexInline(
         const child_box = tree.boxes.items[child_id];
         child = child_box.next_sibling;
         if (child_box.style.position == .absolute or child_box.style.position == .fixed) continue;
-        const measured = try measureBoxInline(allocator, tree, child_id, registry, shaping_mode);
+        const measured = try measureBoxInlineCached(allocator, tree, child_id, registry, shaping_mode, cache);
         const contribution = if (row_axis)
             resolveFlexMainContribution(child_box, measured)
         else

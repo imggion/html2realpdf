@@ -9,18 +9,29 @@ const renderer = html2realpdf.render;
 const pdf = html2realpdf.pdf;
 const font = html2realpdf.font;
 const geometry = html2realpdf.geometry;
+const resources = html2realpdf.resources;
 
-const abi_version_value: u32 = 2;
+const abi_version_value: u32 = 3;
 
 var last_output_len: usize = 0;
 
+/// Owned output of one render. PDF and image renders share this handle shape
+/// and its `pdf_result_*` accessors; image renders also set pixel dimensions.
 const PdfResult = struct {
     bytes: []u8 = &.{},
     error_message: []u8 = &.{},
     diagnostics_json: []u8 = &.{},
     page_count: u32 = 0,
+    image_width: u32 = 0,
+    image_height: u32 = 0,
     status: i32 = 0,
 };
+
+/// Status for image options that are out of range (quality, scale, width,
+/// format, subsampling, background). Values are never clamped silently.
+const status_invalid_image_option: i32 = -7;
+/// Status for an image whose pixel count or dimensions exceed output limits.
+const status_image_too_large: i32 = -8;
 
 const JsonMetadata = struct {
     title: ?[]const u8 = null,
@@ -84,6 +95,21 @@ const JsonRenderOptions = struct {
     cssProfile: renderer.CssProfile = .document,
     marginBoxes: []const JsonMarginBox = &.{},
     pageRules: []const JsonPageRule = &.{},
+};
+
+const JsonImageOptions = struct {
+    format: []const u8 = "jpeg",
+    widthCss: f64 = 800,
+    scale: f64 = 1,
+    /// Integer 1...100; the JavaScript wrapper converts its 0...1 value.
+    quality: f64 = 80,
+    background: []const u8 = "#ffffff",
+    chromaSubsampling: ?[]const u8 = null,
+};
+
+const JsonImageRenderOptions = struct {
+    cssProfile: renderer.CssProfile = .web,
+    image: JsonImageOptions = .{},
 };
 
 const PdfContext = struct {
@@ -448,6 +474,115 @@ fn renderPdfWithJson(
     });
 }
 
+/// Renders HTML into an owned auto-height image result. Read it with the
+/// shared `pdf_result_*` accessors plus `image_result_width/height`, and
+/// release it with `pdf_result_free`.
+export fn render_html_to_image_with_context_json_options(
+    context_handle: usize,
+    ptr: usize,
+    len: usize,
+    options_ptr: usize,
+    options_len: usize,
+) usize {
+    const context = contextFromHandle(context_handle) orelse return createErrorResult(-3, "PDF context handle is invalid");
+    if (!validMemoryRange(options_ptr, options_len)) return createErrorResult(-4, "Render options memory range is invalid");
+    if (!validMemoryRange(ptr, len)) return createErrorResult(-3, "HTML input memory range is invalid");
+    const raw_ptr: [*]const u8 = @ptrFromInt(options_ptr);
+    const parsed = std.json.parseFromSlice(
+        JsonImageRenderOptions,
+        std.heap.wasm_allocator,
+        raw_ptr[0..options_len],
+        .{ .ignore_unknown_fields = true },
+    ) catch return createErrorResult(-4, "Image render options JSON is invalid");
+    defer parsed.deinit();
+    const image = parsed.value.image;
+
+    if (!std.mem.eql(u8, image.format, "jpeg")) return createErrorResult(status_invalid_image_option, "Image format must be \"jpeg\"");
+    if (!std.math.isFinite(image.quality) or image.quality != @round(image.quality) or image.quality < 1 or image.quality > 100) {
+        return createErrorResult(status_invalid_image_option, "Image quality must be an integer from 1 to 100");
+    }
+    if (!std.math.isFinite(image.scale) or image.scale < renderer.min_image_scale or image.scale > renderer.max_image_scale) {
+        return createErrorResult(status_invalid_image_option, "Image scale must be between 0.5 and 4");
+    }
+    if (!std.math.isFinite(image.widthCss) or image.widthCss < 1 or image.widthCss > renderer.max_image_width_css) {
+        return createErrorResult(status_invalid_image_option, "Image width must be between 1 and 4096 CSS pixels");
+    }
+    const quality: u8 = @intFromFloat(image.quality);
+    const subsampling: renderer.ChromaSubsampling = if (image.chromaSubsampling) |value|
+        if (std.mem.eql(u8, value, "4:2:0"))
+            .@"4:2:0"
+        else if (std.mem.eql(u8, value, "4:4:4"))
+            .@"4:4:4"
+        else
+            return createErrorResult(status_invalid_image_option, "Chroma subsampling must be \"4:2:0\" or \"4:4:4\"")
+    else if (quality >= 90) .@"4:4:4" else .@"4:2:0";
+    var background = geometry.parseColor(image.background) orelse return createErrorResult(status_invalid_image_option, "Image background is not a supported CSS color");
+    if (background.alpha < 1) {
+        // JPEG is opaque; a translucent background is resolved over white.
+        const alpha = std.math.clamp(background.alpha, 0, 1);
+        background = .{
+            .red = background.red * alpha + (1 - alpha),
+            .green = background.green * alpha + (1 - alpha),
+            .blue = background.blue * alpha + (1 - alpha),
+        };
+    }
+
+    const result = std.heap.wasm_allocator.create(PdfResult) catch return 0;
+    result.* = .{};
+    var registry = context.registry();
+    const input_ptr: [*]const u8 = @ptrFromInt(ptr);
+    const rendered = renderer.renderHtmlToImage(std.heap.wasm_allocator, input_ptr[0..len], .{
+        .width_css = @floatCast(image.widthCss),
+        .scale = @floatCast(image.scale),
+        .quality = quality,
+        .subsampling = subsampling,
+        .background = background,
+        .font_registry = &registry,
+        .css_profile = parsed.value.cssProfile,
+    }) catch |err| {
+        setResultError(result, renderStatus(err), @errorName(err));
+        return @intFromPtr(result);
+    };
+    result.bytes = rendered.bytes;
+    result.diagnostics_json = rendered.diagnostics_json;
+    result.page_count = 1;
+    result.image_width = @intCast(rendered.width);
+    result.image_height = @intCast(rendered.height);
+    return @intFromPtr(result);
+}
+
+/// Lists external resources referenced by an HTML string (see
+/// `resources.zig`) as a JSON array in the result bytes. Hosts without a
+/// browser resolve them and splice embedded data back before rendering.
+export fn html_resource_references_json(ptr: usize, len: usize) usize {
+    if (!validMemoryRange(ptr, len)) return createErrorResult(-3, "HTML input memory range is invalid");
+    const result = std.heap.wasm_allocator.create(PdfResult) catch return 0;
+    result.* = .{};
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
+    defer arena_state.deinit();
+    const input_ptr: [*]const u8 = @ptrFromInt(ptr);
+    const references = resources.collect(arena_state.allocator(), input_ptr[0..len]) catch |err| {
+        setResultError(result, renderStatus(err), @errorName(err));
+        return @intFromPtr(result);
+    };
+    result.bytes = resources.toJson(std.heap.wasm_allocator, references) catch |err| {
+        setResultError(result, renderStatus(err), @errorName(err));
+        return @intFromPtr(result);
+    };
+    result.diagnostics_json = std.heap.wasm_allocator.dupe(u8, "[]") catch &.{};
+    return @intFromPtr(result);
+}
+
+export fn image_result_width(handle: usize) u32 {
+    const result = pdfResultFromHandle(handle) orelse return 0;
+    return result.image_width;
+}
+
+export fn image_result_height(handle: usize) u32 {
+    const result = pdfResultFromHandle(handle) orelse return 0;
+    return result.image_height;
+}
+
 fn marginBoxFromJson(input: JsonMarginBox) renderer.MarginBox {
     return .{
         .name = input.name,
@@ -510,6 +645,8 @@ fn renderStatus(err: anyerror) i32 {
         error.OutOfMemory => -2,
         error.UnsupportedImage => -5,
         error.InvalidDataUrl, error.InvalidJpeg, error.InvalidPng => -6,
+        error.InvalidImageWidth, error.InvalidImageScale, error.InvalidImageQuality => status_invalid_image_option,
+        error.OutputImageTooLarge => status_image_too_large,
         else => -1,
     };
 }
