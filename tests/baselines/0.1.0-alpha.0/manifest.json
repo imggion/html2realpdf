@@ -14,11 +14,11 @@
     },
     "analytics-report": {
       "pages": 3,
-      "pdfBytes": 114576,
-      "sha256": "ba24a4f8df9ede0295a37e474bd4758fb42f19c26ebb70ee3e0d27e57ae7dd91",
-      "renderMilliseconds": 107.857,
-      "wasmMemoryBytesBefore": 6029312,
-      "wasmMemoryBytesAfter": 6029312,
+      "pdfBytes": 126908,
+      "sha256": "3c34f2bdb4650d7abac88bb6bafc49e6467659b3b59511a1693d94114e87bb60",
+      "renderMilliseconds": 88.476,
+      "wasmMemoryBytesBefore": 11796480,
+      "wasmMemoryBytesAfter": 12845056,
       "screenshot": "analytics-report-page-1.png"
     },
     "rounded-operations": {
