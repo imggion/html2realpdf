@@ -502,7 +502,7 @@ pub const Painter = struct {
                 var last = index;
                 while (last + 1 < end) {
                     const candidate = list.commands.items[last + 1];
-                    if (candidate.page_index != page_index or !sharesGroupPrefix(candidate.opacity_groups, command.opacity_groups, depth + 1)) break;
+                    if (candidate.page_index != page_index or !sharesGroupPrefix(candidate.opacity_groups.*, command.opacity_groups.*, depth + 1)) break;
                     last += 1;
                 }
                 try self.pushLayer();
@@ -617,7 +617,7 @@ pub const Painter = struct {
     // ------------------------------------------------------------------
 
     fn applyCommandClips(self: *Painter, page_command: display_list.PageCommand) !void {
-        if (page_command.clip_paths.len > 0) {
+        if (page_command.clip_paths.items.len > 0) {
             for (page_command.clip_paths.slice()) |clip| {
                 try self.pushRoundedClip(clip.rect, clip.radii orelse .{}, self.device.multiply(clip.transform), false);
             }
@@ -1506,8 +1506,8 @@ test "opacity groups composite as one isolated layer" {
     var group = box.OpacityGroupPath{};
     group.append(3, 0.5);
     var list = try testList(arena, &.{
-        .{ .page_index = 0, .opacity_groups = group, .command = .{ .fill_rect = .{ .rect = .{ .x = 0, .y = 0, .width = 4, .height = 4 }, .color = .{ .red = 1, .green = 0, .blue = 0 } } } },
-        .{ .page_index = 0, .opacity_groups = group, .command = .{ .fill_rect = .{ .rect = .{ .x = 0, .y = 0, .width = 4, .height = 4 }, .color = .{ .red = 0, .green = 0, .blue = 1 } } } },
+        .{ .page_index = 0, .opacity_groups = &group, .command = .{ .fill_rect = .{ .rect = .{ .x = 0, .y = 0, .width = 4, .height = 4 }, .color = .{ .red = 1, .green = 0, .blue = 0 } } } },
+        .{ .page_index = 0, .opacity_groups = &group, .command = .{ .fill_rect = .{ .rect = .{ .x = 0, .y = 0, .width = 4, .height = 4 }, .color = .{ .red = 0, .green = 0, .blue = 1 } } } },
     }, 4, 4);
     defer list.deinit(arena);
     const pixmap = try renderPage(arena, &list, 0, .{});

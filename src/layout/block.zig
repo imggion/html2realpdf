@@ -343,7 +343,7 @@ fn layoutOnce(
                     if (child_box.style.float_direction == .right) {
                         const target_right = band.x + band.width - child_box.margin.right;
                         const shift = target_right - (rect.x + rect.width);
-                        floats.shiftFragments(state.fragments.items[float_fragment_start..], shift, 0);
+                        try floats.shiftFragments(state.side_allocator, state.fragments.items[float_fragment_start..], shift, 0);
                         rect.x += shift;
                     }
                     try float_context.add(.{
@@ -416,7 +416,7 @@ fn layoutOnce(
                                 .suppress_break_after = true,
                             },
                         );
-                        applyAvoidSiblingBoundary(
+                        try applyAvoidSiblingBoundary(
                             state,
                             boundary_break,
                             sibling_group_fragment_start,
@@ -539,13 +539,13 @@ fn applyAvoidSiblingBoundary(
     latest_fragment_start: usize,
     group_y: *f32,
     cursor_y: *f32,
-) void {
+) !void {
     if (!boundary_break.isAvoid()) return;
     const fragment_start = group_fragment_start orelse return;
     if (fragmentedTableRangeSpansFragmentainers(state, latest_fragment_start)) return;
     const shift = state.atomicFragmentainerShift(group_y.*, @max(cursor_y.* - group_y.*, 0));
     if (shift <= 0) return;
-    floats.shiftFragments(state.fragments.items[fragment_start..], 0, shift);
+    try floats.shiftFragments(state.side_allocator, state.fragments.items[fragment_start..], 0, shift);
     group_y.* += shift;
     cursor_y.* += shift;
 }

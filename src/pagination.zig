@@ -68,10 +68,14 @@ pub const PagedDocument = struct {
     page_specs: std.ArrayList(PageSpec) = .empty,
     page_count: usize,
     page_spec: PageSpec,
+    /// Owns per-page clip-path stacks; display lists borrow it. Fragments
+    /// also borrow the source `LayoutDocument`'s side storage.
+    side_storage: ?*layout.SideStorage = null,
 
     pub fn deinit(self: *PagedDocument, allocator: std.mem.Allocator) void {
         self.fragments.deinit(allocator);
         self.page_specs.deinit(allocator);
+        if (self.side_storage) |storage| storage.destroy();
     }
 };
 
@@ -93,6 +97,9 @@ pub fn paginateWithRules(
 ) !PagedDocument {
     var fragments = try std.ArrayList(PagedFragment).initCapacity(allocator, document.fragments.items.len);
     errdefer fragments.deinit(allocator);
+    const side_storage = try layout.SideStorage.create(allocator);
+    errdefer side_storage.destroy();
+    const side_allocator = side_storage.allocator();
 
     const sequence = PageSequence{ .document = document, .base = page_spec, .rules = page_rules };
     var page_count: usize = 1;
@@ -101,7 +108,7 @@ pub fn paginateWithRules(
         if (fragment.fixed) {
             try fragments.append(allocator, .{ .page_index = 0, .fragment = fragment });
         } else if (fragment.kind == .box and fragment.rect.height > 0) {
-            try appendSplitBox(allocator, &fragments, fragment, sequence, &page_count);
+            try appendSplitBox(allocator, side_allocator, &fragments, fragment, sequence, &page_count);
         } else {
             var page_index = sequence.pageIndex(fragment.rect.y);
             var page_start = sequence.start(page_index);
@@ -122,7 +129,7 @@ pub fn paginateWithRules(
             const page_clip = clipForPage(fragment.clip_rect, fragment.clip_radii, page_start, content_height);
             page_fragment.clip_rect = page_clip.rect;
             page_fragment.clip_radii = page_clip.radii;
-            page_fragment.clip_paths = clipPathsForPage(fragment.clip_paths, page_start, content_height, page_y - fragment.rect.y);
+            page_fragment.clip_paths = try clipPathsForPage(side_allocator, fragment.clip_paths, page_start, content_height, page_y - fragment.rect.y);
             page_fragment.image_content_rect = rectForPage(fragment.image_content_rect, page_start);
             try fragments.append(allocator, .{ .page_index = page_index, .fragment = page_fragment });
             page_count = @max(page_count, page_index + 1);
@@ -159,6 +166,7 @@ pub fn paginateWithRules(
         .page_specs = page_specs,
         .page_count = page_count,
         .page_spec = page_spec,
+        .side_storage = side_storage,
     };
 }
 
@@ -344,6 +352,7 @@ fn isWhite(color: geometry.Color) bool {
 
 fn appendSplitBox(
     allocator: std.mem.Allocator,
+    side_allocator: std.mem.Allocator,
     output: *std.ArrayList(PagedFragment),
     fragment: layout.Fragment,
     sequence: PageSequence,
@@ -377,7 +386,7 @@ fn appendSplitBox(
         const page_clip = clipForPage(fragment.clip_rect, fragment.clip_radii, page_start, content_height);
         segment.clip_rect = page_clip.rect;
         segment.clip_radii = page_clip.radii;
-        segment.clip_paths = clipPathsForPage(fragment.clip_paths, page_start, content_height, -page_start);
+        segment.clip_paths = try clipPathsForPage(side_allocator, fragment.clip_paths, page_start, content_height, -page_start);
         segment.image_content_rect = rectForPage(fragment.image_content_rect, page_start);
         const is_last = segment_height >= remaining;
         if (is_split) {
@@ -454,24 +463,25 @@ fn clipForPage(
 }
 
 fn clipPathsForPage(
+    allocator: std.mem.Allocator,
     absolute_paths: layout.ClipPathStack,
     page_start: f32,
     content_height: f32,
     transform_shift: f32,
-) layout.ClipPathStack {
-    var result = absolute_paths;
+) !layout.ClipPathStack {
+    if (absolute_paths.items.len == 0) return absolute_paths;
+    const items = try allocator.alloc(layout.ClipPath, absolute_paths.items.len);
     var write_index: usize = 0;
     for (absolute_paths.slice()) |path| {
         const page_clip = clipForPage(path.rect, path.radii, page_start, content_height);
         const rect = page_clip.rect orelse continue;
-        result.items[write_index] = path;
-        result.items[write_index].rect = rect;
-        result.items[write_index].radii = page_clip.radii;
-        result.items[write_index].transform = shiftedTransform(path.transform, 0, transform_shift);
+        items[write_index] = path;
+        items[write_index].rect = rect;
+        items[write_index].radii = page_clip.radii;
+        items[write_index].transform = shiftedTransform(path.transform, 0, transform_shift);
         write_index += 1;
     }
-    result.len = @intCast(write_index);
-    return result;
+    return .{ .items = items[0..write_index] };
 }
 
 fn slicedDecorationRadii(fragment: layout.Fragment, is_first: bool, is_last: bool) box.BorderRadii {
@@ -780,7 +790,9 @@ test "page clipping keeps only radii on uncut overflow edges" {
         .bottom_right = .{ .x = 16, .y = 8 },
         .bottom_left = .{ .x = 10, .y = 5 },
     };
-    fragment.appendClipPath(0, .{ .width = 100, .height = 250 }, radii);
+    var clip_storage = std.heap.ArenaAllocator.init(allocator);
+    defer clip_storage.deinit();
+    try fragment.appendClipPath(clip_storage.allocator(), 0, .{ .width = 100, .height = 250 }, radii);
     try fragments.append(allocator, fragment);
     const continuous = layout.LayoutDocument{
         .fragments = fragments,

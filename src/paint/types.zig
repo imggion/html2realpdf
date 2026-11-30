@@ -160,7 +160,8 @@ pub const PageCommand = struct {
     clip_transform: geometry.AffineTransform = .identity,
     clip_paths: layout_types.ClipPathStack = .{},
     opacity: f32 = 1,
-    opacity_groups: box.OpacityGroupPath = .{},
+    /// Borrowed from the paged document's layout (see `Fragment`).
+    opacity_groups: *const box.OpacityGroupPath = &box.OpacityGroupPath.none,
     transform: geometry.AffineTransform = .identity,
 };
 

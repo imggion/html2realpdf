@@ -94,26 +94,33 @@ fn layoutOne(state: anytype, pending: Pending, containing: geometry.Rect) !void 
         containing.y + containing.height - value - margin_bottom - rect.height
     else
         pending.static_position.y + margin_top;
-    floats.shiftFragments(state.fragments.items[fragment_start..], target_x - rect.x, target_y - rect.y);
+    try floats.shiftFragments(state.side_allocator, state.fragments.items[fragment_start..], target_x - rect.x, target_y - rect.y);
 
-    const inherited_clips = if (style.position == .fixed) types.ClipPathStack{} else ancestorClips(state, pending.box_id);
+    var clip_buffer: [types.ClipPathStack.capacity]types.ClipPath = undefined;
+    const inherited_clips = if (style.position == .fixed) clip_buffer[0..0] else ancestorClips(state, pending.box_id, &clip_buffer);
     for (state.fragments.items[fragment_start..]) |*fragment| {
         fragment.fixed = style.position == .fixed;
         fragment.positioned_group = pending.box_id;
         fragment.z_index = style.z_index;
-        for (inherited_clips.slice()) |clip| fragment.appendClipPath(clip.owner_box, clip.rect, clip.radii);
+        for (inherited_clips) |clip| try fragment.appendClipPath(state.side_allocator, clip.owner_box, clip.rect, clip.radii);
     }
 }
 
-fn ancestorClips(state: anytype, box_id: box.BoxId) types.ClipPathStack {
-    var result = types.ClipPathStack{};
+/// Clipping ancestors, nearest first, up to the clip stack capacity.
+fn ancestorClips(state: anytype, box_id: box.BoxId, buffer: *[types.ClipPathStack.capacity]types.ClipPath) []const types.ClipPath {
+    var count: usize = 0;
     var ancestor = state.tree.boxes.items[box_id].parent;
     while (ancestor) |ancestor_id| {
         const source = state.tree.boxes.items[ancestor_id];
-        if (source.style.overflow.clips()) if (overflowClipPath(state, ancestor_id)) |clip| result.append(clip);
+        if (source.style.overflow.clips() and count < buffer.len) {
+            if (overflowClipPath(state, ancestor_id)) |clip| {
+                buffer[count] = clip;
+                count += 1;
+            }
+        }
         ancestor = source.parent;
     }
-    return result;
+    return buffer[0..count];
 }
 
 fn overflowClipPath(state: anytype, box_id: box.BoxId) ?types.ClipPath {
@@ -144,8 +151,8 @@ pub fn assignPaintMetadata(state: anytype) !void {
     defer state.allocator.free(orders);
     const opacity = try state.allocator.alloc(f32, count);
     defer state.allocator.free(opacity);
-    const opacity_groups = try state.allocator.alloc(box.OpacityGroupPath, count);
-    defer state.allocator.free(opacity_groups);
+    // Kept in side storage: fragments point at their box's path.
+    const opacity_groups = try state.side_allocator.alloc(box.OpacityGroupPath, count);
     const transforms = try state.allocator.alloc(geometry.AffineTransform, count);
     defer state.allocator.free(transforms);
     @memset(orders, 0);
@@ -157,11 +164,13 @@ pub fn assignPaintMetadata(state: anytype) !void {
     for (state.fragments.items) |*fragment| {
         fragment.paint_order = orders[fragment.source_box];
         fragment.opacity = opacity[fragment.source_box];
-        fragment.opacity_groups = opacity_groups[fragment.source_box];
+        fragment.opacity_groups = &opacity_groups[fragment.source_box];
         fragment.transform = transforms[fragment.source_box];
-        if (fragment.clip_paths.len > 0) {
-            for (fragment.clip_paths.mutableSlice()) |*clip| clip.transform = transforms[clip.owner_box];
-            fragment.clip_transform = fragment.clip_paths.items[0].transform;
+        if (fragment.clip_paths.items.len > 0) {
+            const clips = try state.side_allocator.dupe(types.ClipPath, fragment.clip_paths.items);
+            for (clips) |*clip| clip.transform = transforms[clip.owner_box];
+            fragment.clip_paths = .{ .items = clips };
+            fragment.clip_transform = clips[0].transform;
         } else if (fragment.clip_rect != null) {
             if (nearestClippingAncestor(state, fragment.source_box)) |ancestor_id| {
                 fragment.clip_transform = transforms[ancestor_id];

@@ -181,7 +181,7 @@ fn layoutTableRow(
 
     row_height = @max(row_height, row_source.style.height.resolve(state.page_height orelse 0) orelse 1);
     state.fragments.items[row_fragment_id].rect.height = row_height;
-    alignCellContents(state, cell_layouts.items, row_height);
+    try alignCellContents(state, cell_layouts.items, row_height);
     for (state.fragments.items[row_start_fragment..]) |*fragment| {
         fragment.table_id = table_id;
         fragment.is_table_header = is_header_row;
@@ -335,7 +335,7 @@ fn layoutPass(
                     header_height + row_height <= page_height and
                     last_repeated_page != target_page;
                 const shift = page_height - page_y + (if (should_repeat_header) header_height else 0);
-                floats.shiftFragments(state.fragments.items[row_layout.fragment_start..], 0, shift);
+                try floats.shiftFragments(state.side_allocator, state.fragments.items[row_layout.fragment_start..], 0, shift);
                 row_y += shift;
                 if (should_repeat_header) {
                     try cloneTableSection(
@@ -368,7 +368,7 @@ fn layoutPass(
 
                     row_layout.deinit(state.allocator);
                     state.restoreLayoutCheckpoint(row_checkpoint);
-                    for (state.fragments.items[sibling_group_fragment_start.?..]) |*fragment| shiftFragmentY(fragment, shift);
+                    for (state.fragments.items[sibling_group_fragment_start.?..]) |*fragment| try shiftFragmentY(state.side_allocator, fragment, shift);
                     row_y += shift;
                     sibling_group_y += shift;
                     kept_group = true;
@@ -498,7 +498,7 @@ fn layoutPass(
             if (completes_here) {
                 var final_cell = spanning_cell;
                 final_cell.row_span = 1;
-                alignCellContents(state, &.{final_cell}, spanned_height);
+                try alignCellContents(state, &.{final_cell}, spanned_height);
             }
         }
         for (active_spans) |*active| {
@@ -595,7 +595,7 @@ fn expandTableRootWidth(state: anytype, table_id: box.BoxId, extra: f32) void {
     }
 }
 
-fn alignCellContents(state: anytype, cells: []const CellLayout, row_height: f32) void {
+fn alignCellContents(state: anytype, cells: []const CellLayout, row_height: f32) !void {
     var row_baseline: ?f32 = null;
     for (cells) |cell| {
         if (cell.row_span > 1) continue;
@@ -620,7 +620,7 @@ fn alignCellContents(state: anytype, cells: []const CellLayout, row_height: f32)
             else => 0,
         };
         if (shift > 0) {
-            for (state.fragments.items[cell.root + 1 .. cell.end]) |*fragment| shiftFragmentY(fragment, shift);
+            for (state.fragments.items[cell.root + 1 .. cell.end]) |*fragment| try shiftFragmentY(state.side_allocator, fragment, shift);
         }
         root.rect.height = @max(root.rect.height, row_height);
     }
@@ -635,10 +635,10 @@ fn firstTextBaseline(state: anytype, start: usize, end: usize) ?f32 {
     return null;
 }
 
-fn shiftFragmentY(fragment: *Fragment, shift: f32) void {
+fn shiftFragmentY(allocator: std.mem.Allocator, fragment: *Fragment, shift: f32) !void {
     fragment.rect.y += shift;
     if (fragment.clip_rect) |*clip| clip.y += shift;
-    fragment.clip_paths.shift(0, shift);
+    fragment.clip_paths = try fragment.clip_paths.shifted(allocator, 0, shift);
     if (fragment.image_content_rect) |*content| content.y += shift;
 }
 
@@ -654,7 +654,7 @@ fn cloneTableSection(
     defer state.allocator.free(copies);
     @memcpy(copies, state.fragments.items[start..end]);
     const shift = target_y - source_y;
-    floats.shiftFragments(copies, 0, shift);
+    try floats.shiftFragments(state.side_allocator, copies, 0, shift);
     try state.fragments.appendSlice(state.allocator, copies);
 }
 

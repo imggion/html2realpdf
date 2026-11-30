@@ -496,6 +496,9 @@ pub const OpacityGroupPath = struct {
     values: [32]f32 = @splat(1),
     len: u8 = 0,
 
+    /// Shared empty path that fragments and commands point to by default.
+    pub const none: OpacityGroupPath = .{};
+
     pub fn append(self: *@This(), id: BoxId, opacity: f32) void {
         if (self.len < self.ids.len) {
             self.ids[self.len] = id;

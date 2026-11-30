@@ -757,7 +757,7 @@ fn layoutItem(state: anytype, item: *Item, container_style: box.Style, area: geo
         alignmentOffset(block_alignment, free_y);
     const target_x = area.x + source.margin.left + offset_x;
     const target_y = area.y + source.margin.top + offset_y;
-    floats.shiftFragments(state.fragments.items[item.fragment_start..item.fragment_end], target_x - item.rect.x, target_y - item.rect.y);
+    try floats.shiftFragments(state.side_allocator, state.fragments.items[item.fragment_start..item.fragment_end], target_x - item.rect.x, target_y - item.rect.y);
     item.rect.x = target_x;
     item.rect.y = target_y;
 }
