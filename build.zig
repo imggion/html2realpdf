@@ -194,6 +194,7 @@ pub fn build(b: *std.Build) void {
         "pdf_result_free",
         "image_result_width",
         "image_result_height",
+        "html_resource_references_json",
     };
 
     const wasm = b.addExecutable(.{

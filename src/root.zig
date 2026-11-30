@@ -17,6 +17,7 @@ pub const display_list = @import("display_list.zig");
 pub const pdfa = @import("pdfa.zig");
 pub const pdf = @import("pdf.zig");
 pub const render = @import("render.zig");
+pub const resources = @import("resources.zig");
 pub const build_info = @import("build_info");
 
 /// Retains allocator exports required by native C objects even when a small

@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const dom = @import("dom.zig");
+const inline_svg = @import("inline_svg.zig");
 const html = @import("html.zig");
 const geometry = @import("geometry.zig");
 const expressions = @import("css/expressions.zig");
@@ -920,6 +921,9 @@ pub const Style = struct {
     overflow: Overflow = .visible,
     text_overflow: TextOverflow = .clip,
     aspect_ratio: AspectRatio = .{},
+    /// Cascaded SVG declarations for an inline `<svg>` element or one of its
+    /// descendants (see `inline_svg.zig`). Never inherited.
+    svg_declarations: []const u8 = "",
     object_fit: ObjectFit = .fill,
     object_position: ObjectPosition = .{},
     vertical_align: VerticalAlign = .baseline,
@@ -1015,6 +1019,9 @@ pub const Box = struct {
     intrinsic_width: ?f32 = null,
     intrinsic_height: ?f32 = null,
     intrinsic_ratio: ?f32 = null,
+    /// Image source owned by the tree instead of a DOM attribute: serialized
+    /// markup for an inline `<svg>`, or empty when it was omitted.
+    replaced_source: ?[]const u8 = null,
 
     is_floating: bool = false,
     is_positioned: bool = false,
@@ -1028,9 +1035,13 @@ pub const Box = struct {
 pub const BoxTree = struct {
     boxes: std.ArrayList(Box),
     root: BoxId,
+    /// Serialized inline SVG markup referenced by `Box.replaced_source`.
+    owned_sources: std.ArrayList([]u8) = .empty,
 
-    /// Releases only Box Tree storage; DOM source slices are owned elsewhere.
+    /// Releases Box Tree storage; DOM source slices are owned elsewhere.
     pub fn deinit(self: *BoxTree, allocator: std.mem.Allocator) void {
+        for (self.owned_sources.items) |source| allocator.free(source);
+        self.owned_sources.deinit(allocator);
         self.boxes.deinit(allocator);
     }
 
@@ -1070,12 +1081,17 @@ pub const Builder = struct {
             .boxes = try std.ArrayList(Box).initCapacity(allocator, 0),
         };
         errdefer state.boxes.deinit(allocator);
+        errdefer {
+            for (state.owned_sources.items) |source| allocator.free(source);
+            state.owned_sources.deinit(allocator);
+        }
 
         const root = (try state.buildNode(root_node, null)) orelse return BuildError.RootDoesNotGenerateBox;
 
         var tree = BoxTree{
             .boxes = state.boxes,
             .root = root,
+            .owned_sources = state.owned_sources,
         };
         errdefer tree.deinit(allocator);
 
@@ -1095,6 +1111,7 @@ const BuildState = struct {
     document: *const dom.Document,
     styles: []const Style,
     boxes: std.ArrayList(Box),
+    owned_sources: std.ArrayList([]u8) = .empty,
 
     /// Walks DOM nodes and emits the raw box tree before CSS anonymous boxes.
     ///
@@ -1147,6 +1164,7 @@ const BuildState = struct {
                     .is_out_of_flow = style.position == .absolute or style.position == .fixed,
                 };
 
+                if (element.tag == .svg) return try self.buildInlineSvg(node_id, element, box, parent_box);
                 if (box.kind == .replaced) {
                     fillIntrinsicSize(&box, element);
                 }
@@ -1162,6 +1180,43 @@ const BuildState = struct {
                 return box_id;
             },
         }
+    }
+
+    /// An inline `<svg>` becomes one replaced box whose source is the
+    /// serialized subtree. Its descendants never produce boxes, so SVG text
+    /// cannot enter the HTML flow; validation happens later, in render.
+    fn buildInlineSvg(self: *BuildState, node_id: dom.NodeId, element: dom.Element, initial: Box, parent_box: ?BoxId) !?BoxId {
+        var svg_box = initial;
+        const size = inline_svg.intrinsicSize(element);
+        svg_box.intrinsic_width = size.width;
+        svg_box.intrinsic_height = size.height;
+        if (size.width) |width| {
+            if (size.height) |height| svg_box.intrinsic_ratio = width / height;
+        }
+        // The `width`/`height` attributes are presentational hints, so any
+        // author CSS value wins. A `viewBox`-only SVG fills its container like
+        // in browsers.
+        if (svg_box.style.width.isAuto()) {
+            if (parseSvgDimensionAttribute(getAttributeValue(element.attributes, "width"))) |width| {
+                svg_box.style.width = width;
+            } else if (size.fills_container and svg_box.style.height.isAuto()) {
+                svg_box.style.width = .{ .percent = 1 };
+            }
+        }
+        if (svg_box.style.height.isAuto()) {
+            if (parseSvgDimensionAttribute(getAttributeValue(element.attributes, "height"))) |height| svg_box.style.height = height;
+        }
+
+        try self.owned_sources.ensureUnusedCapacity(self.allocator, 1);
+        const source = inline_svg.serialize(self.allocator, self.document, self.styles, node_id) catch |err| switch (err) {
+            // Oversized markup is reported by render validation like any other
+            // invalid SVG; "<svg/>" can never validate.
+            error.SvgTooComplex => try self.allocator.dupe(u8, "<svg/>"),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        self.owned_sources.appendAssumeCapacity(source);
+        svg_box.replaced_source = source;
+        return try self.appendBox(svg_box, parent_box);
     }
 
     /// Text boxes inherit text-facing style but stay inline participants.
@@ -1706,7 +1761,7 @@ fn boxTypeForElement(element: dom.Element, style: Style) BoxType {
 
 fn isReplacedElement(tag: dom.Tag) bool {
     return switch (tag) {
-        .img => true,
+        .img, .svg => true,
         else => false,
     };
 }
@@ -1746,6 +1801,20 @@ fn getAttributeValue(attributes: []const html.Attribute, name: []const u8) ?[]co
     }
 
     return null;
+}
+
+/// Outer `<svg>` `width`/`height` attributes map to CSS like browsers'
+/// presentation attributes: unitless numbers and `px` become lengths, `%`
+/// becomes a percentage; other units are left to CSS.
+fn parseSvgDimensionAttribute(value: ?[]const u8) ?Length {
+    const trimmed = std.mem.trim(u8, value orelse return null, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const is_percent = trimmed[trimmed.len - 1] == '%';
+    const is_px = trimmed.len > 2 and std.ascii.eqlIgnoreCase(trimmed[trimmed.len - 2 ..], "px");
+    const number = if (is_percent) trimmed[0 .. trimmed.len - 1] else if (is_px) trimmed[0 .. trimmed.len - 2] else trimmed;
+    const parsed = std.fmt.parseFloat(f32, number) catch return null;
+    if (!std.math.isFinite(parsed) or parsed < 0) return null;
+    return if (is_percent) .{ .percent = parsed / 100 } else .{ .px = parsed };
 }
 
 fn parsePositiveFloat(value: ?[]const u8) ?f32 {

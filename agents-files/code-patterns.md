@@ -124,6 +124,22 @@
   Opaque gradients use PDF shadings; varying-alpha gradients remain native
   non-overlapping vector bands rather than rasterizing the subtree.
 
+## HTML strings without a browser
+
+- Browser snapshots stay the source of truth for Elements and refs; never
+  route them through the inline-SVG or resource-reference paths.
+- Inline SVG descendants never become boxes. Their HTML computed style only
+  feeds inheritance; box-level values are neutralized so profile checks see
+  only real HTML boxes. Unsupported SVG is reported, never rasterized in core.
+- `svg.zig` reads the first `style` occurrence and literal attribute values:
+  `Declarations` keeps one final value per property, and serialization quotes
+  instead of entity-escaping attributes.
+- Node never fetches. Resources are resolved from `resources.zig` byte
+  ranges and spliced back before render; policies (`fallback`,
+  `resourcePolicy`, `unsupportedCss`) are applied to core diagnostics after it.
+- Grid `fr` tracks follow "find the size of an fr" with min-content bases;
+  browser snapshots freeze tracks in px, so this matters for HTML strings.
+
 ## Raster output
 
 - Keep raster and PDF backends independent consumers of the same display

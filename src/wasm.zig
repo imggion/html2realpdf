@@ -9,6 +9,7 @@ const renderer = html2realpdf.render;
 const pdf = html2realpdf.pdf;
 const font = html2realpdf.font;
 const geometry = html2realpdf.geometry;
+const resources = html2realpdf.resources;
 
 const abi_version_value: u32 = 3;
 
@@ -547,6 +548,28 @@ export fn render_html_to_image_with_context_json_options(
     result.page_count = 1;
     result.image_width = @intCast(rendered.width);
     result.image_height = @intCast(rendered.height);
+    return @intFromPtr(result);
+}
+
+/// Lists external resources referenced by an HTML string (see
+/// `resources.zig`) as a JSON array in the result bytes. Hosts without a
+/// browser resolve them and splice embedded data back before rendering.
+export fn html_resource_references_json(ptr: usize, len: usize) usize {
+    if (!validMemoryRange(ptr, len)) return createErrorResult(-3, "HTML input memory range is invalid");
+    const result = std.heap.wasm_allocator.create(PdfResult) catch return 0;
+    result.* = .{};
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
+    defer arena_state.deinit();
+    const input_ptr: [*]const u8 = @ptrFromInt(ptr);
+    const references = resources.collect(arena_state.allocator(), input_ptr[0..len]) catch |err| {
+        setResultError(result, renderStatus(err), @errorName(err));
+        return @intFromPtr(result);
+    };
+    result.bytes = resources.toJson(std.heap.wasm_allocator, references) catch |err| {
+        setResultError(result, renderStatus(err), @errorName(err));
+        return @intFromPtr(result);
+    };
+    result.diagnostics_json = std.heap.wasm_allocator.dupe(u8, "[]") catch &.{};
     return @intFromPtr(result);
 }
 

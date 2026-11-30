@@ -81,6 +81,9 @@ pub fn append(
         const size = parseSize(sizes.atRepeating(reverse_index, "auto"));
         const repeat = parseRepeat(repeats.atRepeating(reverse_index, "repeat"));
         const source = parseUrl(image_value);
+        // External URLs only reach the core from HTML strings without a
+        // browser; render reports them and they paint nothing.
+        if (source) |url| if (!isEmbeddedImageSource(url)) continue;
         const intrinsic = if (source) |url| imageIntrinsicSize(allocator, url) else null;
         const tile_size = resolveTileSize(fragment.rect, size, intrinsic);
         if (tile_size.width <= 0 or tile_size.height <= 0) continue;
@@ -446,6 +449,25 @@ fn resolveTileSize(paint_rect: geometry.Rect, size: Size, intrinsic: ?IntrinsicS
         if (size.width == null and size.height != null and value.height > 0) width = height * value.width / value.height;
     }
     return .{ .width = @max(width, 0), .height = @max(height, 0) };
+}
+
+/// Image sources the PDF and raster backends decode: base64 PNG, JPEG, and
+/// SVG data URLs.
+pub fn isEmbeddedImageSource(source: []const u8) bool {
+    return svg.isDataUrl(source) or
+        std.mem.startsWith(u8, source, "data:image/png;base64,") or
+        std.mem.startsWith(u8, source, "data:image/jpeg;base64,") or
+        std.mem.startsWith(u8, source, "data:image/jpg;base64,");
+}
+
+/// Returns the first `url(...)` layer that is not an embedded image source.
+pub fn firstExternalSource(background_image: []const u8) ?[]const u8 {
+    const images = splitTopLevel(background_image, ',');
+    for (images.values[0..images.len]) |value| {
+        const url = parseUrl(trim(value)) orelse continue;
+        if (!isEmbeddedImageSource(url)) return url;
+    }
+    return null;
 }
 
 fn imageIntrinsicSize(allocator: std.mem.Allocator, source: []const u8) ?IntrinsicSize {

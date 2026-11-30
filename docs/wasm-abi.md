@@ -93,6 +93,44 @@ convert them to PNG first), `SVG_NOT_RASTERIZED` for SVG that fails parsing
 at raster time, and `IMAGE_DECODE_FAILED` for malformed PNG data. These
 diagnostics use phase `raster`.
 
+## HTML strings without a browser (version 3)
+
+Browser snapshots embed every resource and replace inline SVG before calling
+the renderer. Hosts that render HTML strings directly (Node, raw WASM) get the
+following core behavior instead:
+
+- Inline `<svg>` elements become replaced elements. Their subtree is
+  serialized with the cascaded SVG properties of each element (presentation
+  attributes, inline styles, stylesheet rules, `var()`, `currentColor`) and
+  validated by the same SVG subset as data URLs. Descendant text never enters
+  the HTML flow. A subtree that fails validation keeps its layout box, paints
+  nothing, and adds a warning with phase `paint`:
+  `INLINE_SVG_UNSUPPORTED` (valid SVG outside the native subset) or
+  `INLINE_SVG_INVALID` (malformed, or over the 8 MiB / 4096-shape / depth
+  limits).
+- `<img>` sources and CSS `url(...)` backgrounds that are not base64 PNG,
+  JPEG, or SVG data URLs are never fetched: they paint nothing and add
+  `RESOURCE_OMITTED` (phase `paint`) instead of failing the render.
+
+```
+html_resource_references_json(html_ptr, html_len) -> handle
+```
+
+Lists the external resources an HTML string references, using the renderer's
+own tokenizer, as a JSON array in the result bytes (read with
+`pdf_result_data_ptr/len`, free with `pdf_result_free`):
+
+```json
+[{ "kind": "image", "url": "img/logo.png?v=1&x=2", "start": 120, "end": 143, "tagStart": 102, "tagEnd": 170 }]
+```
+
+`kind` is `image` (`<img src>`), `stylesheet` (`<link rel~=stylesheet href>`),
+or `background` (`url(...)` in a `style` attribute or `<style>` block). `url`
+is HTML-decoded; `start`/`end` are UTF-8 byte offsets of the URL text in the
+input and `tagStart`/`tagEnd` of the whole start tag (images and
+stylesheets). Data URLs are skipped. The Node entry resolves these through
+`resourceResolver`, splices embedded data back, and only then renders.
+
 ## Result handles
 
 Every nonzero handle can be inspected for status, bytes, page count, error and

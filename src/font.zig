@@ -161,7 +161,7 @@ pub const ResolvedFont = struct {
     style: box.FontStyle,
 
     pub fn metrics(self: ResolvedFont) Metrics {
-        return Metrics.parse(self.data) catch unreachable;
+        return cachedMetrics(self.data);
     }
 };
 
@@ -181,6 +181,57 @@ pub fn shape(
 }
 
 pub const detectDirection = harfbuzz.detectDirection;
+
+/// Parsed font tables and HarfBuzz faces reused for one render.
+///
+/// Layout resolves a font for every codepoint and measures many short runs;
+/// re-parsing the table directory and rebuilding HarfBuzz faces each time
+/// dominated render time. Entries are keyed by the font byte slice, which
+/// every caller keeps alive and unchanged for the whole render.
+pub const ShapingCache = struct {
+    faces: harfbuzz.FontCache = .{},
+    metrics: MetricsCache = .{},
+    previous_metrics: ?*MetricsCache = null,
+};
+
+const MetricsCache = struct {
+    const capacity = 32;
+
+    keys: [capacity][]const u8 = undefined,
+    values: [capacity]Metrics = undefined,
+    len: usize = 0,
+};
+
+threadlocal var active_metrics: ?*MetricsCache = null;
+
+/// Starts reusing parsed fonts on this thread until `endShapingScope`. Test
+/// builds shape with the identity shaper and do not link HarfBuzz.
+pub fn beginShapingScope(cache: *ShapingCache) void {
+    cache.previous_metrics = active_metrics;
+    active_metrics = &cache.metrics;
+    if (!builtin.is_test) harfbuzz.beginRenderScope(&cache.faces);
+}
+
+pub fn endShapingScope(cache: *ShapingCache) void {
+    active_metrics = cache.previous_metrics;
+    if (!builtin.is_test) harfbuzz.endRenderScope(&cache.faces);
+}
+
+/// Callers only pass fonts that already parsed successfully (built-in faces
+/// and registrations validated by `Metrics.parse`).
+fn cachedMetrics(data: []const u8) Metrics {
+    const cache = active_metrics orelse return Metrics.parse(data) catch unreachable;
+    for (cache.keys[0..cache.len], cache.values[0..cache.len]) |key, value| {
+        if (key.ptr == data.ptr and key.len == data.len) return value;
+    }
+    const parsed = Metrics.parse(data) catch unreachable;
+    if (cache.len < MetricsCache.capacity) {
+        cache.keys[cache.len] = data;
+        cache.values[cache.len] = parsed;
+        cache.len += 1;
+    }
+    return parsed;
+}
 
 pub fn shapeWithMode(
     allocator: std.mem.Allocator,
@@ -505,7 +556,7 @@ pub const Metrics = struct {
 };
 
 pub fn builtInMetrics(face: Face) Metrics {
-    return Metrics.parse(face.bytes()) catch unreachable;
+    return cachedMetrics(face.bytes());
 }
 
 /// Builds a compact, valid TrueType font while preserving original glyph IDs.

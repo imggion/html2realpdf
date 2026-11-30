@@ -72,6 +72,91 @@ const hb_cluster_level_monotone_characters = 1;
 const hb_direction_ltr = 4;
 const hb_direction_rtl = 5;
 
+/// HarfBuzz objects for the fonts shaped during one render.
+///
+/// Creating an `hb_face_t` parses and sanitizes the font's GSUB/GPOS tables
+/// and builds lookup accelerators, and shape plans are cached on the face.
+/// Recreating them for every text run made shaping dominate render time, so
+/// renders open a scope with `beginRenderScope` and reuse one face/font per
+/// font byte slice until `endRenderScope`. Faces borrow the font bytes
+/// (read-only blob), which every caller keeps alive for the whole render.
+/// Outside a scope, `shape` keeps the original create-and-destroy behavior.
+pub const FontCache = struct {
+    const capacity = 32;
+
+    const Entry = struct {
+        data_ptr: [*]const u8,
+        data_len: usize,
+        units_per_em: u16,
+        objects: FontObjects,
+    };
+
+    entries: [capacity]Entry = undefined,
+    len: usize = 0,
+    previous: ?*FontCache = null,
+
+    fn lookup(self: *FontCache, font_data: []const u8, units_per_em: u16) ?*Font {
+        for (self.entries[0..self.len]) |entry| {
+            if (entry.data_ptr == font_data.ptr and entry.data_len == font_data.len and entry.units_per_em == units_per_em) return entry.objects.font;
+        }
+        return null;
+    }
+
+    fn insert(self: *FontCache, font_data: []const u8, units_per_em: u16, objects: FontObjects) bool {
+        if (self.len == capacity) return false;
+        self.entries[self.len] = .{
+            .data_ptr = font_data.ptr,
+            .data_len = font_data.len,
+            .units_per_em = units_per_em,
+            .objects = objects,
+        };
+        self.len += 1;
+        return true;
+    }
+
+    fn deinit(self: *FontCache) void {
+        for (self.entries[0..self.len]) |entry| entry.objects.destroy();
+        self.len = 0;
+    }
+};
+
+const FontObjects = struct {
+    blob: *Blob,
+    face: *Face,
+    font: *Font,
+
+    fn create(font_data: []const u8, units_per_em: u16) error{OutOfMemory}!FontObjects {
+        const blob = hb_blob_create(font_data.ptr, @intCast(font_data.len), hb_memory_mode_readonly, null, null) orelse return error.OutOfMemory;
+        errdefer hb_blob_destroy(blob);
+        const face = hb_face_create(blob, 0) orelse return error.OutOfMemory;
+        errdefer hb_face_destroy(face);
+        const font = hb_font_create(face) orelse return error.OutOfMemory;
+        hb_ot_font_set_funcs(font);
+        hb_font_set_scale(font, units_per_em, units_per_em);
+        return .{ .blob = blob, .face = face, .font = font };
+    }
+
+    fn destroy(self: FontObjects) void {
+        hb_font_destroy(self.font);
+        hb_face_destroy(self.face);
+        hb_blob_destroy(self.blob);
+    }
+};
+
+threadlocal var active_cache: ?*FontCache = null;
+
+/// Starts reusing HarfBuzz faces on this thread until `endRenderScope`.
+pub fn beginRenderScope(cache: *FontCache) void {
+    cache.* = .{ .previous = active_cache };
+    active_cache = cache;
+}
+
+/// Destroys the scope's faces and restores the enclosing scope, if any.
+pub fn endRenderScope(cache: *FontCache) void {
+    cache.deinit();
+    active_cache = cache.previous;
+}
+
 pub fn shape(
     allocator: std.mem.Allocator,
     font_data: []const u8,
@@ -80,15 +165,20 @@ pub fn shape(
     direction: Direction,
 ) std.mem.Allocator.Error!Run {
     if (text.len == 0) return .{ .glyphs = &.{}, .direction = direction };
-    const blob = hb_blob_create(font_data.ptr, @intCast(font_data.len), hb_memory_mode_readonly, null, null) orelse return error.OutOfMemory;
-    defer hb_blob_destroy(blob);
-    const face = hb_face_create(blob, 0) orelse return error.OutOfMemory;
-    defer hb_face_destroy(face);
 
-    const hb_font = hb_font_create(face) orelse return error.OutOfMemory;
-    defer hb_font_destroy(hb_font);
-    hb_ot_font_set_funcs(hb_font);
-    hb_font_set_scale(hb_font, units_per_em, units_per_em);
+    var uncached: ?FontObjects = null;
+    defer if (uncached) |objects| objects.destroy();
+    const hb_font = font: {
+        if (active_cache) |cache| {
+            if (cache.lookup(font_data, units_per_em)) |cached| break :font cached;
+            const objects = try FontObjects.create(font_data, units_per_em);
+            if (cache.insert(font_data, units_per_em, objects)) break :font objects.font;
+            uncached = objects;
+            break :font objects.font;
+        }
+        uncached = try FontObjects.create(font_data, units_per_em);
+        break :font uncached.?.font;
+    };
 
     const buffer = hb_buffer_create() orelse return error.OutOfMemory;
     defer hb_buffer_destroy(buffer);
@@ -107,31 +197,52 @@ pub fn shape(
     const positions = hb_buffer_get_glyph_positions(buffer, &position_count) orelse return error.OutOfMemory;
     const glyph_count = @min(info_count, position_count);
     const glyphs = try allocator.alloc(Glyph, glyph_count);
-    for (glyphs, 0..) |*glyph, index| {
-        const cluster_start = @min(infos[index].cluster, @as(u32, @intCast(text.len)));
-        var cluster_end: u32 = @intCast(text.len);
-        for (infos[0..glyph_count]) |candidate| {
-            if (candidate.cluster > cluster_start) cluster_end = @min(cluster_end, candidate.cluster);
-        }
-        var maps_cluster = true;
-        for (infos[0..index]) |previous| {
-            if (previous.cluster == cluster_start) {
-                maps_cluster = false;
-                break;
-            }
-        }
+    errdefer allocator.free(glyphs);
+    try mapClusters(allocator, infos[0..glyph_count], positions[0..glyph_count], @intCast(text.len), glyphs);
+    return .{ .glyphs = glyphs, .direction = direction };
+}
+
+/// Fills `glyphs` from HarfBuzz output. A glyph's cluster ends at the next
+/// larger cluster value in the run (or the text end), and only the first
+/// glyph of each cluster maps it. Runs can hold a whole paragraph during
+/// intrinsic measurement, so this stays O(n log n) instead of comparing every
+/// glyph pair.
+fn mapClusters(
+    allocator: std.mem.Allocator,
+    infos: []const GlyphInfo,
+    positions: []const GlyphPosition,
+    text_len: u32,
+    glyphs: []Glyph,
+) std.mem.Allocator.Error!void {
+    const sorted = try allocator.alloc(u32, infos.len);
+    defer allocator.free(sorted);
+    for (infos, sorted) |info, *cluster| cluster.* = info.cluster;
+    std.mem.sort(u32, sorted, {}, std.sort.asc(u32));
+
+    var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, @as(usize, text_len) + 1);
+    defer seen.deinit(allocator);
+
+    for (glyphs, infos, positions) |*glyph, info, position| {
+        const cluster_start = @min(info.cluster, text_len);
+        const next_index = std.sort.upperBound(u32, sorted, cluster_start, orderU32);
+        const cluster_end = if (next_index < sorted.len) @min(sorted[next_index], text_len) else text_len;
+        const maps_cluster = !seen.isSet(cluster_start);
+        if (info.cluster <= text_len) seen.set(info.cluster);
         glyph.* = .{
-            .glyph_id = if (infos[index].codepoint <= std.math.maxInt(u16)) @intCast(infos[index].codepoint) else 0,
-            .x_advance = positions[index].x_advance,
-            .y_advance = positions[index].y_advance,
-            .x_offset = positions[index].x_offset,
-            .y_offset = positions[index].y_offset,
+            .glyph_id = if (info.codepoint <= std.math.maxInt(u16)) @intCast(info.codepoint) else 0,
+            .x_advance = position.x_advance,
+            .y_advance = position.y_advance,
+            .x_offset = position.x_offset,
+            .y_offset = position.y_offset,
             .cluster_start = cluster_start,
             .cluster_end = @max(cluster_end, cluster_start),
             .maps_cluster = maps_cluster,
         };
     }
-    return .{ .glyphs = glyphs, .direction = direction };
+}
+
+fn orderU32(key: u32, item: u32) std.math.Order {
+    return std.math.order(key, item);
 }
 
 pub fn detectDirection(text: []const u8) Direction {
@@ -249,4 +360,44 @@ export fn wcslen(value: [*]const u32) usize {
     var length: usize = 0;
     while (value[length] != 0) length += 1;
     return length;
+}
+
+test "cluster mapping matches the pairwise definition for ligature and RTL runs" {
+    const allocator = std.testing.allocator;
+    // Ligature (two glyphs share cluster 0), a mark on cluster 3, and an
+    // RTL-ordered run whose clusters decrease through the buffer.
+    const runs = [_][]const u32{
+        &.{ 0, 0, 3, 3, 5, 9 },
+        &.{ 9, 7, 7, 4, 2, 0 },
+        &.{ 0, 2, 2, 2, 6, 6 },
+        &.{11},
+    };
+    for (runs) |clusters| {
+        const text_len: u32 = 10;
+        var infos: [8]GlyphInfo = undefined;
+        var positions: [8]GlyphPosition = undefined;
+        for (clusters, 0..) |cluster, index| {
+            infos[index] = .{ .codepoint = @intCast(index + 1), .mask = 0, .cluster = cluster, .var1 = 0, .var2 = 0 };
+            positions[index] = .{ .x_advance = @intCast(index * 10), .y_advance = 0, .x_offset = 0, .y_offset = 0, .variation = 0 };
+        }
+        const glyphs = try allocator.alloc(Glyph, clusters.len);
+        defer allocator.free(glyphs);
+        try mapClusters(allocator, infos[0..clusters.len], positions[0..clusters.len], text_len, glyphs);
+
+        for (glyphs, 0..) |glyph, index| {
+            const cluster_start = @min(infos[index].cluster, text_len);
+            var cluster_end: u32 = text_len;
+            for (infos[0..clusters.len]) |candidate| {
+                if (candidate.cluster > cluster_start) cluster_end = @min(cluster_end, candidate.cluster);
+            }
+            var maps_cluster = true;
+            for (infos[0..index]) |previous| {
+                if (previous.cluster == cluster_start) maps_cluster = false;
+            }
+            try std.testing.expectEqual(cluster_start, glyph.cluster_start);
+            try std.testing.expectEqual(@max(cluster_end, cluster_start), glyph.cluster_end);
+            try std.testing.expectEqual(maps_cluster, glyph.maps_cluster);
+            try std.testing.expectEqual(positions[index].x_advance, glyph.x_advance);
+        }
+    }
 }

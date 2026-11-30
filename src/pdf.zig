@@ -87,8 +87,8 @@ const SvgCatalog = struct {
             resources.deinit(allocator);
         }
         for (list.commands.items, 0..) |page_command, command_index| {
-            if (page_command.command != .image or !svg.isDataUrl(page_command.command.image.source)) continue;
-            var document = try svg.parseDataUrl(allocator, page_command.command.image.source);
+            if (page_command.command != .image or !svg.isSource(page_command.command.image.source)) continue;
+            var document = try svg.parseSource(allocator, page_command.command.image.source);
             var owns_document = true;
             errdefer if (owns_document) document.deinit(allocator);
             var prepared_texts = try std.ArrayList(PreparedSvgText).initCapacity(allocator, document.texts.items.len);
@@ -730,9 +730,12 @@ fn pageContent(
     try writer.writeAll("q\n");
     var command_index: usize = 0;
     while (command_index < list.commands.items.len) {
-        const page_command = list.commands.items[command_index];
+        // Every page scans the whole list; only copy this page's commands,
+        // which are large.
+        const command_ref = &list.commands.items[command_index];
         defer command_index += 1;
-        if (page_command.page_index != page_index) continue;
+        if (command_ref.page_index != page_index) continue;
+        const page_command = command_ref.*;
         if (active_group_index) |active_index| {
             const active = opacity_groups[active_index];
             const direct_depth = active.depth + 1;
@@ -1890,7 +1893,7 @@ fn writeImageObjects(
     font_usage: *const FontUsage,
 ) !void {
     const writer = &output.writer;
-    if (svg.isDataUrl(image_command.source)) {
+    if (svg.isSource(image_command.source)) {
         const prepared = prepared_svg orelse return svg.Error.InvalidSvg;
         const content = try svgFormContent(allocator, prepared, image_command, font_usage);
         defer allocator.free(content);

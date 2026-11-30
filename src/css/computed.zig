@@ -68,6 +68,8 @@ pub const Context = struct {
     ua_style: ?*const box.Style = null,
     diagnostics: ?*std.ArrayList(diagnostics.Diagnostic) = null,
     logical_direction: ?box.Direction = null,
+    /// The element is an inline `<svg>` or inside one.
+    svg_subtree: bool = false,
 
     fn expressionContext(self: Context, font_size: f32) expressions.Context {
         return .{

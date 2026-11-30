@@ -1360,3 +1360,17 @@ test "cascade: CSS-wide keywords and currentColor resolve at computed value time
     try std.testing.expectEqualStrings("#123456", fixture.styles[card].background.?);
     try std.testing.expectEqual(box.Length.auto, fixture.styles[card].max_width);
 }
+
+test "pseudo-element selectors drop out of a list without discarding the rule" {
+    var stylesheet = try parseStylesheet(
+        std.testing.allocator,
+        "*, ::after, *::before, ::backdrop { box-sizing: border-box } p::first-line, a.x::after { color: red } ::marker { color: blue } h1 { margin: 0 }",
+    );
+    defer stylesheet.deinit(std.testing.allocator);
+    // Rules whose selectors all target pseudo-elements match nothing and
+    // are dropped; the following rules still parse.
+    try std.testing.expectEqual(@as(usize, 2), stylesheet.rules.len);
+    try std.testing.expectEqual(@as(usize, 1), stylesheet.rules[0].selectors.len);
+    try std.testing.expectEqual(SelectorTest.universal, stylesheet.rules[0].selectors[0].parts[0].tests[0]);
+    try std.testing.expectEqualStrings("h1", stylesheet.rules[1].selectors[0].parts[0].tests[0].tag);
+}

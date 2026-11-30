@@ -224,6 +224,12 @@ test("RenderedImage returns defensive copies and typed blobs", () => {
   assert.throws(() => result.bytes, /disposed/);
 });
 
-test("renderImage requires a browser environment", async () => {
+test("the browser entry needs a DOM; Node renders strings through the node entry", async () => {
+  // dist/index.js is the browser build; `node.test.mjs` covers strings in Node.
   await assert.rejects(renderImage("<p>x</p>"), { name: "UnsupportedEnvironmentError" });
+  const { renderImage: renderInNode } = await import("@imggion/html2realpdf");
+  const image = await renderInNode("<p>x</p>", { width: 40 });
+  assert.equal(image.mimeType, "image/jpeg");
+  image.dispose();
+  await assert.rejects(renderInNode({ current: null }), { name: "UnsupportedEnvironmentError" });
 });

@@ -34,11 +34,21 @@ framework dependency.
 13. `src/diagnostics.zig` defines structured phase-aware diagnostics shared by
     the native renderer and ABI.
 14. `src/wasm.zig` exposes ABI v3 contexts and independent result handles for PDFs and images.
-15. `bindings/js/src/` snapshots browser input in an inert, deterministic
+15. Without a browser, HTML strings reach the core as authored: inline
+    `<svg>` becomes a replaced element whose markup carries cascaded SVG
+    properties (`src/inline_svg.zig`), and non-embedded image sources are
+    omitted with diagnostics instead of failing. `src/resources.zig` reports
+    external references (with byte ranges) through
+    `html_resource_references_json` so the Node entry can resolve them first.
+16. `bindings/js/src/` snapshots browser input in an inert, deterministic
     media/viewport environment (with resolver-controlled stylesheets), resolves
     default and selected `@page` geometry into typed rules, and runs WASM in a
     Worker by default, returning `PdfDocument`. Its optional `canvasToSvg`
     bridge materializes live canvases in DOM order before SVG validation.
+    `Html2RealPdf` takes a `SourcePreparation`: the browser snapshot, or in
+    Node (`node.ts`, selected by the `node` export condition and the `./node`
+    subpath) string preparation through `node-source.ts` plus post-render
+    policy checks on core diagnostics.
 
 The local browser harness loads the package through a generated content-addressed
 runtime under `bindings/js/.browser-build/`; `manifest.json` binds one JS module

@@ -68,6 +68,23 @@ interface WasmExports {
   ): number;
   image_result_width(handle: number): number;
   image_result_height(handle: number): number;
+  html_resource_references_json(pointer: number, length: number): number;
+}
+
+/**
+ * External resource referenced by an HTML string, as reported by
+ * `src/resources.zig`. Offsets are UTF-8 byte positions in the input.
+ */
+export interface ResourceReference {
+  kind: "image" | "stylesheet" | "background";
+  /** URL text after HTML character-reference decoding. */
+  url: string;
+  /** Byte range of the URL text, without quotes. */
+  start: number;
+  end: number;
+  /** Byte range of the whole start tag for `image` and `stylesheet`. */
+  tagStart?: number;
+  tagEnd?: number;
 }
 
 /** Owned JavaScript result copied out of WASM memory. */
@@ -94,6 +111,24 @@ export interface WasmImageResult {
  * memory invalidates borrowed views. After a WASM trap the whole instance is
  * discarded without further calls, including cleanup against damaged state.
  */
+/**
+ * WebAssembly `i32` results reach JavaScript as signed numbers, so addresses
+ * and lengths above 2 GiB would turn negative. Statuses stay signed.
+ */
+function withUnsignedAddresses(exports: WasmExports): WasmExports {
+  const unsigned = <Args extends unknown[]>(call: (...args: Args) => number) => (...args: Args) => call(...args) >>> 0;
+  return {
+    ...exports,
+    alloc: unsigned(exports.alloc),
+    pdf_result_data_ptr: unsigned(exports.pdf_result_data_ptr),
+    pdf_result_data_len: unsigned(exports.pdf_result_data_len),
+    pdf_result_error_ptr: unsigned(exports.pdf_result_error_ptr),
+    pdf_result_error_len: unsigned(exports.pdf_result_error_len),
+    pdf_result_diagnostics_ptr: unsigned(exports.pdf_result_diagnostics_ptr),
+    pdf_result_diagnostics_len: unsigned(exports.pdf_result_diagnostics_len),
+  };
+}
+
 export class WasmBridge {
   private readonly encoder = new TextEncoder();
   private disposed = false;
@@ -111,8 +146,17 @@ export class WasmBridge {
     } catch {
       result = await WebAssembly.instantiate(await response.arrayBuffer(), {});
     }
+    return WasmBridge.fromInstance(result.instance, fonts);
+  }
 
-    const exports = result.instance.exports as unknown as WasmExports;
+  /** Instantiates from module bytes already in memory, such as a file read in Node. */
+  static async fromBytes(bytes: BufferSource, fonts: readonly FontRegistration[] = []): Promise<WasmBridge> {
+    const result = await WebAssembly.instantiate(bytes, {});
+    return WasmBridge.fromInstance(result.instance, fonts);
+  }
+
+  private static fromInstance(instance: WebAssembly.Instance, fonts: readonly FontRegistration[]): WasmBridge {
+    const exports = withUnsignedAddresses(instance.exports as unknown as WasmExports);
     const abiVersion = exports.html2realpdf_abi_version?.();
     if (abiVersion !== EXPECTED_ABI_VERSION) {
       throw new WasmRenderError(`Unsupported WASM ABI version ${String(abiVersion)}; expected ${EXPECTED_ABI_VERSION}`, -14);
@@ -180,6 +224,16 @@ export class WasmBridge {
         height: this.exports.image_result_height(handle),
         diagnostics,
       }),
+    );
+  }
+
+  /** Lists the external resources an HTML string references. */
+  resourceReferences(html: string): ResourceReference[] {
+    return this.invoke(
+      html,
+      () => ({}),
+      (input, inputLength) => this.exports.html_resource_references_json(input, inputLength),
+      (_handle, bytes) => JSON.parse(new TextDecoder().decode(bytes)) as ResourceReference[],
     );
   }
 

@@ -265,6 +265,11 @@ const CssParser = struct {
         };
     }
 
+    fn freeSelector(self: *CssParser, selector: Selector) void {
+        for (selector.parts) |part| self.allocator.free(part.tests);
+        self.allocator.free(selector.parts);
+    }
+
     fn freeSelectorList(self: *CssParser, selectors: []Selector) void {
         for (selectors) |*sel| {
             for (sel.parts) |*part| {
@@ -283,7 +288,15 @@ const CssParser = struct {
             self.skipWsAndComments();
             if (self.eof() or self.peek() == '{') break;
 
-            if (try self.parseSelector()) |sel| {
+            const parsed = try self.parseSelector();
+            if (self.startsPseudoElement()) {
+                // `::before`, `*::after`: pseudo-elements never match DOM
+                // elements, and HTML strings generate no pseudo boxes. Drop
+                // only this selector so `*, ::before, ::after { … }` (the
+                // Tailwind preflight shape) still applies to `*`.
+                if (parsed) |sel| self.freeSelector(sel);
+                self.skipSelector();
+            } else if (parsed) |sel| {
                 try selectors.append(self.allocator, sel);
             } else break;
 
@@ -300,6 +313,22 @@ const CssParser = struct {
             return &.{};
         }
         return selectors.toOwnedSlice(self.allocator);
+    }
+
+    fn startsPseudoElement(self: *const CssParser) bool {
+        return self.pos + 1 < self.input.len and self.input[self.pos] == ':' and self.input[self.pos + 1] == ':';
+    }
+
+    /// Advances to the `,` or `{` that ends the current selector.
+    fn skipSelector(self: *CssParser) void {
+        var depth: usize = 0;
+        while (!self.eof()) {
+            const c = self.peek();
+            if (depth == 0 and (c == ',' or c == '{')) return;
+            if (c == '(' or c == '[') depth += 1;
+            if ((c == ')' or c == ']') and depth > 0) depth -= 1;
+            _ = self.next();
+        }
     }
 
     fn parseSelector(self: *CssParser) !?Selector {
@@ -627,6 +656,21 @@ fn cssIdentChar(c: u8) bool {
 }
 
 pub fn identifierEquals(css_identifier: []const u8, value: []const u8, ascii_insensitive: bool) bool {
+    // Property and keyword dispatch compares one name against hundreds of
+    // ASCII literals. Without escapes or non-ASCII bytes on either side the
+    // codepoint walk below reduces to a byte comparison, so a length mismatch
+    // decides most candidates immediately.
+    if (css_identifier.len > 0 and value.len > 0 and isPlainAsciiByte(css_identifier[0]) and isPlainAsciiByte(value[0])) {
+        // Both first codepoints are these bytes, so a mismatch decides it.
+        const first = if (ascii_insensitive) std.ascii.toLower(css_identifier[0]) else css_identifier[0];
+        const other = if (ascii_insensitive) std.ascii.toLower(value[0]) else value[0];
+        if (first != other) return false;
+    }
+    if (isPlainAscii(css_identifier) and isPlainAscii(value)) {
+        if (css_identifier.len != value.len) return false;
+        return if (ascii_insensitive) std.ascii.eqlIgnoreCase(css_identifier, value) else std.mem.eql(u8, css_identifier, value);
+    }
+
     var css_index: usize = 0;
     var value_index: usize = 0;
     while (true) {
@@ -637,6 +681,17 @@ pub fn identifierEquals(css_identifier: []const u8, value: []const u8, ascii_ins
         const right = if (ascii_insensitive and value_codepoint.? <= 0x7F) std.ascii.toLower(@intCast(value_codepoint.?)) else value_codepoint.?;
         if (left != right) return false;
     }
+}
+
+fn isPlainAscii(input: []const u8) bool {
+    for (input) |byte| {
+        if (!isPlainAsciiByte(byte)) return false;
+    }
+    return true;
+}
+
+fn isPlainAsciiByte(byte: u8) bool {
+    return byte < 0x80 and byte != '\\';
 }
 
 fn nextCssIdentifierCodepoint(input: []const u8, index: *usize) ?u21 {

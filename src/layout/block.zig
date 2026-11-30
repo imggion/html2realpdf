@@ -200,7 +200,7 @@ fn layoutOnce(
         .page_break_after = break_after,
         .page_break_inside = style.page_break_inside,
         .fragmentainer_inline_insets = fragmentainer_border_insets,
-        .image_source = if (source.kind == .replaced) state.attributeForBox(box_id, "src") else null,
+        .image_source = if (source.kind == .replaced) state.imageSourceForBox(box_id) else null,
         .intrinsic_width = source.intrinsic_width,
         .intrinsic_height = source.intrinsic_height,
         .object_fit = style.object_fit,

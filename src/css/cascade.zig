@@ -11,6 +11,7 @@ const expressions = @import("expressions.zig");
 const variables = @import("variables.zig");
 const shorthands = @import("shorthands.zig");
 const diagnostics = @import("../diagnostics.zig");
+const inline_svg = @import("../inline_svg.zig");
 
 const Stylesheet = syntax.Stylesheet;
 const Specificity = syntax.Specificity;
@@ -104,7 +105,7 @@ pub fn computeStylesWithContext(
     };
     var inline_style_cache = InlineStyleCache{};
 
-    try computeStylesRecursive(document, stylesheets, styles, document.root, null, null, arena, computed_context, &inline_style_cache);
+    try computeStylesRecursive(document, stylesheets, styles, document.root, null, null, .none, arena, computed_context, &inline_style_cache);
 
     return styles;
 }
@@ -116,10 +117,12 @@ fn computeStylesRecursive(
     node_id: dom.NodeId,
     parent_style: ?*const box.Style,
     parent_scope: ?*const variables.Scope,
+    parent_placement: inline_svg.Placement,
     scratch: std.mem.Allocator,
     computed_context: computed.Context,
     inline_style_cache: *InlineStyleCache,
 ) !void {
+    const placement = inline_svg.placementFor(document, node_id, parent_placement);
     const ua_style = box.defaultStyleForNode(document, node_id);
     var style = ua_style;
 
@@ -195,6 +198,7 @@ fn computeStylesRecursive(
     var node_computed_context = computed_context;
     node_computed_context.parent_style = parent_style;
     node_computed_context.ua_style = &ua_style;
+    node_computed_context.svg_subtree = placement.inSvg();
     const inline_declarations = try inline_style_cache.forNode(scratch, document.nodes.items[node_id]);
 
     const custom_scope = try variables.Scope.create(scratch, parent_scope);
@@ -215,14 +219,64 @@ fn computeStylesRecursive(
     try applyMatchedDeclarations(&style, stylesheets, matches.items, custom_scope, node_computed_context, true, scratch);
     try applyInlineStyle(&style, inline_declarations, custom_scope, node_computed_context, scratch, true);
 
+    const node = document.nodes.items[node_id];
+    if (placement.inSvg() and node.kind == .element) {
+        style.svg_declarations = try collectSvgDeclarations(scratch, placement, style, stylesheets, matches.items, inline_declarations, custom_scope);
+    }
+    if (placement == .descendant) neutralizeSvgDescendantBox(&style);
+
     styles[node_id] = style;
 
-    const node = document.nodes.items[node_id];
     var child = node.first_child;
     while (child) |child_id| {
-        try computeStylesRecursive(document, stylesheets, styles, child_id, &style, custom_scope, scratch, computed_context, inline_style_cache);
+        try computeStylesRecursive(document, stylesheets, styles, child_id, &style, custom_scope, placement, scratch, computed_context, inline_style_cache);
         child = document.nodes.items[child_id].next_sibling;
     }
+}
+
+/// Records the final SVG property values that author rules and inline
+/// styles declared for one SVG element, in cascade order (normal rules,
+/// normal inline, important rules, important inline).
+fn collectSvgDeclarations(
+    arena: std.mem.Allocator,
+    placement: inline_svg.Placement,
+    style: box.Style,
+    stylesheets: []const Stylesheet,
+    matches: []const Match,
+    inline_declarations: []const syntax.Declaration,
+    custom_scope: *const variables.Scope,
+) ![]const u8 {
+    var declarations = inline_svg.Declarations{};
+    for ([_]bool{ false, true }) |important| {
+        for (matches) |match| {
+            const rule = stylesheets[match.stylesheet_idx].rules[match.rule_idx];
+            for (rule.declarations) |declaration| {
+                if (declaration.important != important or !inline_svg.isSvgProperty(declaration.name)) continue;
+                const resolved = try variables.resolve(arena, custom_scope, declaration.value) orelse continue;
+                try declarations.set(arena, placement, declaration.name, resolved);
+            }
+        }
+        for (inline_declarations) |declaration| {
+            if (declaration.important != important or !inline_svg.isSvgProperty(declaration.name)) continue;
+            const resolved = try variables.resolve(arena, custom_scope, declaration.value) orelse continue;
+            try declarations.set(arena, placement, declaration.name, resolved);
+        }
+    }
+    return declarations.format(arena, placement, style);
+}
+
+/// SVG descendants never become HTML boxes. Their computed style only feeds
+/// inheritance (fonts, color), so box-level values that profile checks
+/// reject, such as CSS transforms in the document profile, are cleared.
+fn neutralizeSvgDescendantBox(style: *box.Style) void {
+    style.layout_supported = true;
+    style.display = .inlineBox;
+    style.position = .static;
+    style.float_direction = .none;
+    style.transform = &.{};
+    style.background_image = "none";
+    style.box_shadow = "none";
+    style.text_shadow = "none";
 }
 
 fn applyMatchedDirection(
@@ -309,6 +363,8 @@ fn applyCascadedDeclaration(
         return;
     }
     if (!computed.supportsProperty(name)) {
+        // SVG properties are recorded separately for SVG elements.
+        if (computed_context.svg_subtree and inline_svg.isSvgProperty(name)) return;
         try reportUnsupportedProperty(computed_context.allocator, computed_context, name);
         return;
     }

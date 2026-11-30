@@ -747,7 +747,7 @@ pub fn Cursor(comptime State: type) type {
                 .border_radii = if (modern) source.style.border_radii else .{},
                 .vertical_align = source.style.vertical_align,
                 .link_url = link_url,
-                .image_source = self.state.attributeForBox(box_id, "src"),
+                .image_source = self.state.imageSourceForBox(box_id),
                 .image_content_rect = .{
                     .x = border_x + if (modern) source.border.left + source.padding.left else 0,
                     .y = border_y + if (modern) source.border.top + source.padding.top else 0,

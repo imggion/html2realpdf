@@ -50,6 +50,9 @@ const PageSequence = struct {
             const next = page_start + self.extent(index);
             if (target < next - epsilon) return index;
             if (@abs(target - next) <= epsilon) return index + 1;
+            // f32 stops advancing far from the origin; a corrupt or huge
+            // position must not spin forever.
+            if (next <= page_start) return index;
             page_start = next;
         }
     }

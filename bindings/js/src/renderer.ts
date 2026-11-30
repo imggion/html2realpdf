@@ -8,20 +8,33 @@ import { UnsupportedEnvironmentError, WasmRenderError } from "./errors.js";
 import { DEFAULT_IMAGE_WIDTH, normalizeImageOptions, RenderedImage, type NormalizedImageOptions } from "./image.js";
 import { normalizePage, type NormalizedPage } from "./page.js";
 import { PdfDocument } from "./pdf-document.js";
-import { snapshotSource, type SnapshotOptions, type SnapshotPageMarginBox, type SnapshotPageRule } from "./snapshot.js";
-import type { CssProfile, FontRegistration, HtmlSource, ImageRenderOptions, PageBreakRules, PdfMetadata, RendererInit, RenderOptions } from "./types.js";
+import { snapshotSource, type SnapshotOptions, type SnapshotPageMarginBox, type SnapshotPageRule, type SnapshotResult } from "./snapshot.js";
+import type { CssProfile, Diagnostic, FontRegistration, HtmlSource, ImageRenderOptions, PageBreakRules, PdfMetadata, RendererInit, RenderOptions } from "./types.js";
 import { preparePdfExtras, type PdfExtras } from "./attachments.js";
 import { WASM_TRAP_STATUS, WasmBridge, type WasmImageResult, type WasmRenderResult } from "./wasm.js";
 
+/**
+ * Turns a public source into the HTML the core renders. Not part of the
+ * public API: the browser snapshots live DOM state; Node prepares strings
+ * (see `node-source.ts`) and checks core diagnostics against the caller's
+ * policies after the render.
+ */
+export interface SourcePreparation {
+  prepare(source: HtmlSource, options: SnapshotOptions): Promise<SnapshotResult>;
+  check?(diagnostics: readonly Diagnostic[], options: SnapshotOptions): void;
+}
+
+const browserPreparation: SourcePreparation = { prepare: snapshotSource };
+
 /** Common ownership boundary for main-thread and Worker WASM contexts. */
-interface Backend {
+export interface Backend {
   render(html: string, page: NormalizedPage, metadata?: PdfMetadata, cssProfile?: CssProfile, marginBoxes?: readonly SnapshotPageMarginBox[], pageRules?: readonly SnapshotPageRule[], signal?: AbortSignal, extras?: PdfExtras): Promise<WasmRenderResult>;
   renderImage(html: string, image: NormalizedImageOptions, cssProfile: CssProfile, signal?: AbortSignal): Promise<WasmImageResult>;
   dispose(): void;
 }
 
-/** Executes the synchronous bridge on the caller's browser thread. */
-class MainThreadBackend implements Backend {
+/** Executes the synchronous bridge on the caller's thread. */
+export class MainThreadBackend implements Backend {
   constructor(private readonly bridge: WasmBridge) {}
 
   render(html: string, page: NormalizedPage, metadata?: PdfMetadata, cssProfile?: CssProfile, marginBoxes?: readonly SnapshotPageMarginBox[], pageRules?: readonly SnapshotPageRule[], signal?: AbortSignal, extras?: PdfExtras): Promise<WasmRenderResult> {
@@ -195,11 +208,11 @@ class WorkerBackend implements Backend {
 export class Html2RealPdf {
   private disposed = false;
 
-  private constructor(private readonly backend: Backend) {}
+  private constructor(private readonly backend: Backend, private readonly preparation: SourcePreparation) {}
 
   /** @internal */
-  static create(backend: Backend): Html2RealPdf {
-    return new Html2RealPdf(backend);
+  static create(backend: Backend, preparation: SourcePreparation = browserPreparation): Html2RealPdf {
+    return new Html2RealPdf(backend, preparation);
   }
 
   /**
@@ -217,7 +230,7 @@ export class Html2RealPdf {
     options.onProgress?.({ phase: "snapshot", completed: 0, total: 1 });
     const snapshotOptions = snapshotOptionsFor(options, options.cssProfile ?? "document");
     if (options.enableLinks !== undefined) snapshotOptions.enableLinks = options.enableLinks;
-    const snapshot = await snapshotSource(source, snapshotOptions);
+    const snapshot = await this.preparation.prepare(source, snapshotOptions);
     if (options.signal?.aborted) throw abortReason(options.signal);
     options.onProgress?.({ phase: "snapshot", completed: 1, total: 1 });
 
@@ -239,6 +252,7 @@ export class Html2RealPdf {
       if (error instanceof WasmRenderError && error.status === WASM_TRAP_STATUS) this.dispose();
       throw error;
     }
+    this.preparation.check?.(rendered.diagnostics, snapshotOptions);
     options.onProgress?.({ phase: "wasm", completed: 1, total: 1 });
     options.onProgress?.({ phase: "complete", completed: 1, total: 1 });
     return PdfDocument.create(rendered.bytes, rendered.pageCount, [...snapshot.diagnostics, ...rendered.diagnostics]);
@@ -269,7 +283,7 @@ export class Html2RealPdf {
     // Images have no annotations, and the raster backend reads PNG pixels.
     snapshotOptions.enableLinks = false;
     snapshotOptions.imageTarget = true;
-    const snapshot = await snapshotSource(source, snapshotOptions);
+    const snapshot = await this.preparation.prepare(source, snapshotOptions);
     if (options.signal?.aborted) throw abortReason(options.signal);
     options.onProgress?.({ phase: "snapshot", completed: 1, total: 1 });
 
@@ -281,6 +295,7 @@ export class Html2RealPdf {
       if (error instanceof WasmRenderError && error.status === WASM_TRAP_STATUS) this.dispose();
       throw error;
     }
+    this.preparation.check?.(rendered.diagnostics, snapshotOptions);
     options.onProgress?.({ phase: "wasm", completed: 1, total: 1 });
     options.onProgress?.({ phase: "complete", completed: 1, total: 1 });
     return RenderedImage.create(rendered.bytes, rendered.width, rendered.height, [
@@ -393,7 +408,7 @@ export async function renderImage(source: HtmlSource, options: ImageRenderOption
 }
 
 /** Builds snapshot policy shared by PDF and image renders. */
-function snapshotOptionsFor(options: RenderOptions | ImageRenderOptions, cssProfile: CssProfile): SnapshotOptions {
+export function snapshotOptionsFor(options: RenderOptions | ImageRenderOptions, cssProfile: CssProfile): SnapshotOptions {
   const snapshotOptions: SnapshotOptions = {
     resourcePolicy: options.resourcePolicy ?? "error",
     cssProfile,

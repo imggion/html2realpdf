@@ -291,8 +291,32 @@ const NodeState = struct {
     clips: ClipChain = .{},
 };
 
+/// Upper bound for decoded or inline SVG markup.
+pub const max_markup_bytes = 8 * 1024 * 1024;
+
 pub fn isDataUrl(source: []const u8) bool {
     return std.mem.startsWith(u8, source, "data:image/svg+xml;base64,");
+}
+
+/// Inline markup produced by `inline_svg.zig` from an HTML-string `<svg>`
+/// subtree. Data URLs never start with `<`, so the two forms cannot collide.
+pub fn isMarkup(source: []const u8) bool {
+    return std.mem.startsWith(u8, source, "<svg");
+}
+
+/// True for every image source this module lowers natively.
+pub fn isSource(source: []const u8) bool {
+    return isDataUrl(source) or isMarkup(source);
+}
+
+/// Parses either a base64 data URL or inline markup through the same
+/// validator, so both forms admit exactly the same SVG subset.
+pub fn parseSource(allocator: std.mem.Allocator, source: []const u8) !Document {
+    if (isMarkup(source)) {
+        if (source.len > max_markup_bytes) return Error.SvgTooComplex;
+        return parseXml(allocator, source);
+    }
+    return parseDataUrl(allocator, source);
 }
 
 pub fn parseDataUrl(allocator: std.mem.Allocator, source: []const u8) !Document {
@@ -300,7 +324,7 @@ pub fn parseDataUrl(allocator: std.mem.Allocator, source: []const u8) !Document 
     if (!std.mem.startsWith(u8, source, prefix)) return Error.UnsupportedSvg;
     const encoded = source[prefix.len..];
     const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return Error.InvalidDataUrl;
-    if (decoded_len > 8 * 1024 * 1024) return Error.SvgTooComplex;
+    if (decoded_len > max_markup_bytes) return Error.SvgTooComplex;
     const xml = try allocator.alloc(u8, decoded_len);
     defer allocator.free(xml);
     std.base64.standard.Decoder.decode(xml, encoded) catch return Error.InvalidDataUrl;
@@ -420,6 +444,16 @@ fn parseXml(allocator: std.mem.Allocator, xml: []const u8) !Document {
             state.y = try parseOptionalTextLength(attribute(attributes, "y"), document.view_box.height, state.style.font_size);
             state.dx = try parseTextLength(attribute(attributes, "dx") orelse "0", document.view_box.width, state.style.font_size);
             state.dy = try parseTextLength(attribute(attributes, "dy") orelse "0", document.view_box.height, state.style.font_size);
+            // Before the first glyph of its <text>, a <tspan> starts at the
+            // parent's position (`<text y="222"><tspan x="50" dy=".35em">`,
+            // as charting libraries emit); later chunks continue from the
+            // current text position.
+            if (equals(name, "tspan") and !textGroupStarted(&document, parent.text_group.?)) {
+                if (state.x == null) state.x = parent.x;
+                if (state.y == null) state.y = parent.y;
+                state.dx += parent.dx;
+                state.dy += parent.dy;
+            }
         } else if (equals(name, "title") or equals(name, "desc")) {
             state.collect_text = false;
             state.ignore_text = true;
@@ -573,6 +607,11 @@ fn parseTextLength(raw: []const u8, axis: f32, em: f32) !f32 {
         return (std.fmt.parseFloat(f32, value[0 .. value.len - 2]) catch return Error.UnsupportedSvg) * em;
     }
     return parseNumber(value) orelse return Error.UnsupportedSvg;
+}
+
+fn textGroupStarted(document: *const Document, group_id: usize) bool {
+    const texts = document.texts.items;
+    return texts.len > 0 and texts[texts.len - 1].group_id == group_id;
 }
 
 fn appendTextContent(
@@ -1448,4 +1487,24 @@ test "reject SVG constructs that need a scoped raster fallback" {
         allocator,
         "<svg viewBox='0 0 10 10'><rect width='10' height='10' fill='url(#missing)'/></svg>",
     ));
+}
+
+test "a first tspan without coordinates starts at its parent text position" {
+    const allocator = std.testing.allocator;
+    var document = try parseXml(
+        allocator,
+        "<svg viewBox=\"0 0 100 40\"><text x=\"50\" y=\"30\" font-size=\"10\" dy=\"2\"><tspan x=\"20\" dy=\"0.5em\">Jan</tspan>" ++
+            "<tspan dy=\"1em\">Feb</tspan></text><text y=\"12\"><tspan>Mar</tspan></text></svg>",
+    );
+    defer document.deinit(allocator);
+    const texts = document.texts.items;
+    try std.testing.expectEqual(@as(usize, 3), texts.len);
+    // Own x wins; y and dy come from the parent before the first glyph.
+    try std.testing.expectEqual(@as(?f32, 20), texts[0].x);
+    try std.testing.expectEqual(@as(?f32, 30), texts[0].y);
+    try std.testing.expectApproxEqAbs(@as(f32, 7), texts[0].dy, 0.001);
+    // Later chunks continue from the current text position.
+    try std.testing.expectEqual(@as(?f32, null), texts[1].y);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), texts[1].dy, 0.001);
+    try std.testing.expectEqual(@as(?f32, 12), texts[2].y);
 }

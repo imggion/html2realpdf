@@ -1,6 +1,6 @@
 ---
 name: html2realpdf
-description: Integrate and troubleshoot @imggion/html2realpdf in browser TypeScript or JavaScript projects. Use when rendering HTML strings, DOM elements, or React-compatible refs to selectable PDFs or to JPEG images with renderImage; designing production HTML and CSS templates; configuring deterministic A4 layouts, pagination, cards, tables, legends, resources, fonts, SVG, or canvas output; diagnosing clipped content, blank pages, or alignment issues; previewing, downloading, or exporting PDFs; inspecting diagnostics; or migrating supported html2pdf.js chains.
+description: Integrate and troubleshoot @imggion/html2realpdf in browser or Node TypeScript or JavaScript projects. Use when rendering HTML strings, DOM elements, or React-compatible refs to selectable PDFs or to JPEG images with renderImage, including server-side rendering of React markup in Node; designing production HTML and CSS templates; configuring deterministic A4 layouts, pagination, cards, tables, legends, resources, fonts, SVG, or canvas output; diagnosing clipped content, blank pages, or alignment issues; previewing, downloading, or exporting PDFs; inspecting diagnostics; or migrating supported html2pdf.js chains.
 ---
 
 # Use html2realpdf
@@ -11,8 +11,10 @@ Install the ESM package and import only from its public root:
 npm install @imggion/html2realpdf
 ```
 
-The module is safe to import during SSR, but call rendering APIs only in a
-browser. Do not deep-import `dist` files or construct exported result classes.
+In the browser it renders Elements, refs, and HTML strings. In Node the same
+import (the `node` export condition, or `@imggion/html2realpdf/node`) renders
+HTML strings; see "Render in Node" below. Do not deep-import `dist` files or
+construct exported result classes.
 
 ## Choose the API
 
@@ -404,6 +406,44 @@ Inline SVG charts, canvases, gradients, shadows, and PNG images rasterize
 natively. JPEG resources are converted to PNG during the browser snapshot.
 Outputs above 16,777,216 pixels fail with `WasmRenderError` status `-8`; very
 long documents at high scale may need a smaller `scale` or `width`.
+
+### Render in Node
+
+Use Node for server-side output from HTML strings, for example
+`renderToStaticMarkup(<Report />)`:
+
+```ts
+import { createRenderer } from "@imggion/html2realpdf";
+
+const renderer = await createRenderer({ fonts }); // reads the packaged WASM from disk
+try {
+  const image = await renderer.renderImage(html, { width: 1200, scale: 2 });
+  await writeFile("report.jpg", image.bytes);
+  const pdf = await renderer.render(html, { cssProfile: "web" });
+  await writeFile("report.pdf", pdf.toUint8Array());
+} finally {
+  renderer.dispose();
+}
+```
+
+- Pass strings only; Elements and refs throw `UnsupportedEnvironmentError`.
+- Nothing is fetched. Supply `<img>`, `<link rel="stylesheet">`, and CSS
+  `url()` resources through `resourceResolver` (CSS text; PNG, JPEG, or SVG
+  data URL or `Blob`) with `baseUrl` for relative URLs, or set
+  `resourcePolicy: "omit"` to drop them with `RESOURCE_OMITTED`.
+- Inline `<svg>` renders natively at its `width`/`height`/`viewBox` or CSS
+  size, with `currentColor`, presentation attributes, inline styles, and
+  stylesheet classes applied. Its text never becomes page text. Unsupported
+  SVG cannot be rasterized in Node: `fallback: "error"` (default) throws
+  `UnsupportedCssError`, otherwise it is left blank with
+  `INLINE_SVG_UNSUPPORTED`; malformed SVG follows `resourcePolicy`
+  (`INLINE_SVG_INVALID`).
+- Prefer PNG over JPEG `<img>` for `renderImage`; JPEG inputs stay blank in
+  raster output (`IMAGE_FORMAT_NOT_RASTERIZED`).
+- The core cascade styles strings: type, class, id, universal, descendant,
+  and child selectors. Rules with pseudo-classes or attribute selectors are
+  skipped. Set `line-height` on each element that needs it; it does not
+  inherit yet. Prefer inline styles or simple class rules for server templates.
 
 ### Preview options
 

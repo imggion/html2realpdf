@@ -17,7 +17,7 @@
     <img src="https://img.shields.io/badge/-TypeScript-3178c6?style=flat-square&amp;logo=typescript&amp;logoColor=white" alt="TypeScript">
   </p>
   <p>
-    Generate selectable, searchable, vector-based PDFs from HTML in the browser.<br>
+    Generate selectable, searchable, vector-based PDFs and JPEG images from HTML, in the browser or in Node.<br>
     Written in Zig, compiled to WebAssembly, and packaged with a typed TypeScript API.
   </p>
 </div>
@@ -32,6 +32,7 @@
 - [Preview](#preview)
 - [Page layouts](#page-layouts)
 - [Images](#images)
+- [Node and servers](#node-and-servers)
 - [PDF/A and attachments](#pdfa-and-attachments)
 - [Compliance](#compliance)
 - [Benchmark](#benchmark)
@@ -247,6 +248,66 @@ default `cssProfile` for images is `web`.
 JPEG resources inside the page are converted to PNG during the browser
 snapshot. Link annotations have no pixel representation and are omitted.
 `createRenderer()` instances expose the same method as `renderer.renderImage()`.
+
+## Node and servers
+
+In Node the same import renders HTML strings without a browser, for example
+markup from React's `renderToStaticMarkup`:
+
+```ts
+import { readFile, writeFile } from "node:fs/promises";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRenderer } from "@imggion/html2realpdf"; // or "@imggion/html2realpdf/node"
+
+const renderer = await createRenderer({
+  fonts: [{ family: "Inter", data: await readFile("fonts/Inter-Regular.ttf") }],
+});
+try {
+  const html = renderToStaticMarkup(<ReportDocument data={data} />);
+  const image = await renderer.renderImage(html, { width: 1200, scale: 2, quality: 0.8 });
+  await writeFile("report.jpg", image.bytes);
+
+  const pdf = await renderer.render(html, { cssProfile: "web" });
+  await writeFile("report.pdf", pdf.toUint8Array());
+} finally {
+  renderer.dispose();
+}
+```
+
+The package `exports` select this build under the `node` condition, so
+browser bundles never include it. Differences from the browser:
+
+- Sources must be HTML strings; Elements and refs throw
+  `UnsupportedEnvironmentError` because they need a DOM.
+- The WASM module is read from the packaged file (override with `wasmPath`
+  or `wasmBytes`) and renders run on the calling thread.
+- Nothing is fetched. `<img src>`, `<link rel="stylesheet">`, and CSS
+  `url(...)` references go through `resourceResolver`, which must return CSS
+  text for stylesheets and a PNG, JPEG, or SVG data URL or `Blob` for images.
+  Relative URLs need `baseUrl`. Without a resolver, or when it returns
+  `null`, `resourcePolicy` decides: `"error"` (default) throws
+  `ResourceLoadError`, `"omit"` removes the resource with a `RESOURCE_OMITTED`
+  diagnostic.
+- Fonts other than the built-in Noto families must be registered with
+  `createRenderer({ fonts })`.
+- Inline `<svg>` is drawn natively at its CSS or `width`/`height`/`viewBox`
+  size, with `currentColor`, presentation attributes, inline styles, and
+  stylesheet rules (classes, `var()`) applied to its elements. SVG outside the
+  native subset (`<foreignObject>`, filters, `<use>`, ...) cannot be
+  rasterized without a browser: it throws `UnsupportedCssError` with the
+  default `fallback: "error"`, and is left blank with an
+  `INLINE_SVG_UNSUPPORTED` diagnostic otherwise. Malformed SVG follows
+  `resourcePolicy` (`INLINE_SVG_INVALID`). SVG text never becomes page text.
+- JPEG `<img>` sources are embedded in PDFs but not decoded by the image
+  rasterizer (`IMAGE_FORMAT_NOT_RASTERIZED`); use PNG for `renderImage`.
+- Browser-only options (`viewport`, `mediaType`, `includeShadowDom`,
+  `canvasToSvg`, `enableLinks: false`) have no effect. `toBlob()` works,
+  `download()` and `preview()` need a browser.
+- HTML strings are styled by the core cascade. It matches type, class, id,
+  universal, descendant, and child selectors; rules using pseudo-classes or
+  attribute selectors are skipped, and pseudo-element selectors are dropped
+  from their selector list. `line-height` does not inherit yet and `normal`
+  is 1.2em, so set it on the elements where it matters.
 
 ## PDF/A and attachments
 

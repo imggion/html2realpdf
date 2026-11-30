@@ -30,6 +30,8 @@ pub const BoxShadow = paint.types.BoxShadow;
 pub const Command = paint.types.Command;
 pub const PageCommand = paint.types.PageCommand;
 pub const DisplayList = paint.types.DisplayList;
+pub const isEmbeddedImageSource = paint.backgrounds.isEmbeddedImageSource;
+pub const firstExternalBackground = paint.backgrounds.firstExternalSource;
 
 pub fn build(allocator: std.mem.Allocator, document: *const pagination.PagedDocument) !DisplayList {
     var commands = try std.ArrayList(PageCommand).initCapacity(allocator, document.fragments.items.len * 2);
@@ -37,7 +39,8 @@ pub fn build(allocator: std.mem.Allocator, document: *const pagination.PagedDocu
     const ordered = try paint.stacking.orderedFragments(allocator, document.fragments.items);
     defer allocator.free(ordered);
 
-    for (ordered) |paged| {
+    for (ordered) |fragment_index| {
+        const paged = &document.fragments.items[fragment_index];
         const fragment = paged.fragment;
         const command_start = commands.items.len;
         try paint.effects.appendOuterBoxShadows(allocator, &commands, paged.page_index, fragment);
@@ -67,7 +70,10 @@ pub fn build(allocator: std.mem.Allocator, document: *const pagination.PagedDocu
             });
             try paint.effects.appendTextDecoration(allocator, &commands, paged.page_index, fragment);
         } else if (fragment.kind == .replaced) {
-            if (fragment.image_source) |source| {
+            // An empty source is an omitted resource (for example an
+            // unsupported inline SVG): it keeps its layout box and paints nothing.
+            if (fragment.image_source) |source| painted: {
+                if (source.len == 0) break :painted;
                 const content_rect = fragment.image_content_rect orelse fragment.rect;
                 const content_radii = replacedContentRadii(fragment, content_rect);
                 try commands.append(allocator, .{

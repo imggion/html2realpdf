@@ -71,6 +71,7 @@ test: test-wpt test-robustness
 	zig test src/raster.zig
 	zig test src/encode/jpeg.zig
 	zig test src/render.zig
+	zig test src/resources.zig
 	zig test src/css/properties.zig
 	zig test src/layout/fragmentation.zig
 	zig build test-harfbuzz

@@ -36,7 +36,7 @@ pub const Prepared = struct {
 };
 
 pub fn isSvgSource(source: []const u8) bool {
-    return svg.isDataUrl(source);
+    return svg.isSource(source);
 }
 
 pub fn prepare(
@@ -47,7 +47,7 @@ pub fn prepare(
 ) !*Prepared {
     const prepared = try allocator.create(Prepared);
     prepared.* = .{
-        .document = try svg.parseDataUrl(allocator, source),
+        .document = try svg.parseSource(allocator, source),
         .runs = .empty,
         .texts = &.{},
     };
