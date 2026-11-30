@@ -10,6 +10,12 @@ pub fn build(b: *std.Build) void {
     // self-hosted ELF linker rejects; LLD links them on every host.
     const native_use_llvm = target.result.os.tag == .linux;
     const native_use_lld = target.result.os.tag == .linux;
+    // Native C/C++ objects come from `zig cc` system commands, whose cache key
+    // covers only their arguments, not the host CPU. With the implicit native
+    // CPU, a `.zig-cache` restored on another machine (CI runners) reuses
+    // objects with instructions that host lacks, so they target the baseline
+    // CPU unless a CPU was requested explicitly.
+    const native_c_cpu: []const []const u8 = if (target.query.isNativeCpu()) &.{"-mcpu=baseline"} else &.{};
     const harfbuzz = b.dependency("harfbuzz", .{});
     const sheenbidi = b.dependency("sheenbidi", .{});
     const libunibreak = b.dependency("libunibreak", .{});
@@ -27,6 +33,7 @@ pub fn build(b: *std.Build) void {
     const native_harfbuzz_object = buildHarfBuzzObject(
         b,
         target.query.zigTriple(b.allocator) catch @panic("OOM"),
+        native_c_cpu,
         harfbuzz.path("src"),
         harfbuzz_flags,
         "harfbuzz-native.o",
@@ -34,6 +41,7 @@ pub fn build(b: *std.Build) void {
     const wasm_harfbuzz_object = buildHarfBuzzObject(
         b,
         "wasm32-wasi",
+        &.{},
         harfbuzz.path("src"),
         harfbuzz_flags,
         "harfbuzz-wasm.o",
@@ -50,6 +58,7 @@ pub fn build(b: *std.Build) void {
     const native_sheenbidi_object = buildSheenBidiObject(
         b,
         target.query.zigTriple(b.allocator) catch @panic("OOM"),
+        native_c_cpu,
         sheenbidi.path(""),
         sheenbidi_flags,
         "sheenbidi-native.o",
@@ -57,6 +66,7 @@ pub fn build(b: *std.Build) void {
     const wasm_sheenbidi_object = buildSheenBidiObject(
         b,
         "wasm32-wasi",
+        &.{},
         sheenbidi.path(""),
         sheenbidi_flags,
         "sheenbidi-wasm.o",
@@ -64,12 +74,14 @@ pub fn build(b: *std.Build) void {
     const native_libunibreak_object = buildLibunibreakObject(
         b,
         target.query.zigTriple(b.allocator) catch @panic("OOM"),
+        native_c_cpu,
         libunibreak.path("src"),
         "libunibreak-native.o",
     );
     const wasm_libunibreak_object = buildLibunibreakObject(
         b,
         "wasm32-wasi",
+        &.{},
         libunibreak.path("src"),
         "libunibreak-wasm.o",
     );
@@ -286,11 +298,13 @@ pub fn build(b: *std.Build) void {
 fn buildHarfBuzzObject(
     b: *std.Build,
     target_triple: []const u8,
+    cpu_args: []const []const u8,
     include_directory: std.Build.LazyPath,
     flags: []const []const u8,
     output_name: []const u8,
 ) std.Build.LazyPath {
     const command = b.addSystemCommand(&.{ "zig", "c++", "-target", target_triple });
+    command.addArgs(cpu_args);
     command.addArgs(flags);
     command.addArg("-I");
     command.addDirectoryArg(include_directory);
@@ -303,11 +317,13 @@ fn buildHarfBuzzObject(
 fn buildSheenBidiObject(
     b: *std.Build,
     target_triple: []const u8,
+    cpu_args: []const []const u8,
     root_directory: std.Build.LazyPath,
     flags: []const []const u8,
     output_name: []const u8,
 ) std.Build.LazyPath {
     const command = b.addSystemCommand(&.{ "zig", "cc", "-target", target_triple });
+    command.addArgs(cpu_args);
     command.addArgs(flags);
     command.addArg("-I");
     command.addDirectoryArg(root_directory.path(b, "Headers"));
@@ -322,10 +338,12 @@ fn buildSheenBidiObject(
 fn buildLibunibreakObject(
     b: *std.Build,
     target_triple: []const u8,
+    cpu_args: []const []const u8,
     include_directory: std.Build.LazyPath,
     output_name: []const u8,
 ) std.Build.LazyPath {
     const command = b.addSystemCommand(&.{ "zig", "cc", "-target", target_triple });
+    command.addArgs(cpu_args);
     command.addArgs(&.{ "-std=c11", "-Oz", "-I" });
     command.addDirectoryArg(include_directory);
     command.addArg("-c");
